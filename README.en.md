@@ -4,6 +4,8 @@
 
 A native AArch64 Linux port for the first-generation Sony Xperia 5 (Bahamut, Snapdragon 855 / SM8150). The primary test device is the Japanese SOV41 running Arch Linux ARM and KDE Plasma. Hardware integration uses standard Linux interfaces and distribution desktop components.
 
+![Fastfetch screenshot of Xperia 5 running Arch Linux ARM and KDE Plasma](fastfetch.png)
+
 - [Getting started and kernel build (Chinese)](docs/getting-started.md)
 - [Repository layout and source index (Chinese)](docs/project-layout.md)
 - [Userspace packages and local firmware sources (Chinese)](docs/firmware-and-packages.md)

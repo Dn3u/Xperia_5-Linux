@@ -4,6 +4,8 @@
 
 为初代索尼 Xperia 5 移植主线 Linux 内核。设备代号为 Bahamut，采用 Snapdragon 855／SM8150，运行原生 ARM64 Linux。实机主要使用日版 SOV41、Arch Linux ARM 和 KDE Plasma。硬件通过 Linux 标准接口及设备配置接入桌面。
 
+![Xperia 5 运行 Arch Linux ARM 和 KDE Plasma 的 Fastfetch 截图](fastfetch.png)
+
 - [入门与内核构建](docs/getting-started.md)
 - [源码与配置索引](docs/project-layout.md)
 - [用户态软件包与固件来源](docs/firmware-and-packages.md)
