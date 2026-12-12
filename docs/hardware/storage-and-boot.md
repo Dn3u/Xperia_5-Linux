@@ -1,5 +1,13 @@
 # 存储、启动、休眠与散热
 
+## UFS 上游状态与适用范围
+
+主线 Linux 的 SM8150 设备树定义了 UFS 主控 `ufs_mem_hc` 和 PHY `ufs_mem_phy`。Xperia 5（Bahamut）继承 Kumano 公共设备树，其中两者均标为 `status = "disabled"`。直接使用主线设备树启动时，这两个节点默认不会被探测。这里的读写与启动结果来自本项目的设备适配和实测启动配置。 [Bahamut 设备树](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/qcom/sm8150-sony-xperia-kumano-bahamut.dts) · [Kumano 公共设备树](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/qcom/sm8150-sony-xperia-kumano.dtsi)
+
+本项目仅在一台日版 **Xperia 5 SOV41** 上完成 UFS 修复并通过实测。该机的存储器为 **SK hynix H28U72301CMR**，规格 **UFS 2.1**，设备固件版本 **0003**。验证覆盖冷启动识别、指定分区读写与读回校验、运行时挂起恢复，以及从内部 `userdata` 的 Btrfs 根启动 Arch。其他型号的 UFS 未经过测试，同为 Xperia 5 的设备也应先核对实际搭载的存储器型号。
+
+在其他设备上验证前，先准备分区备份和可用的回退镜像，从 microSD 启动并优先只读确认 UFS 型号、分区表和重复读取结果。分区定位以该机实际 GPT 标签和容量为准。Android 固件分区继续只读挂载，刷写 Linux 根文件系统前应确认目标确为 `userdata`，并备份其中原有数据。
+
 ## 根文件系统
 
 SOV41 的主验证配置把 Arch Linux ARM 放在 UFS 的 userdata 分区，使用 Btrfs。microSD 也用于移植与运行验证。initramfs 按 microSD、USB、UFS 的顺序检查候选根。默认扫描 microSD 上可用的分区，对 USB 和 UFS 则匹配 GPT 分区名 userdata。显式指定 UUID、PARTUUID 或 PARTLABEL 时仍按传输类型筛选。识别条件和顺序以 [initramfs 源码](../../initramfs/root/init)为准。
