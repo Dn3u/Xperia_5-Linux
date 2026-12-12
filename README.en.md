@@ -11,7 +11,7 @@ A native AArch64 Linux port for the first-generation Sony Xperia 5 (Bahamut, Sna
 
 ## Hardware status
 
-✓ Confirmed on hardware, △ working with limitations.
+✓ Confirmed on hardware, △ working with limitations. Status reflects recent checks and device-owner testing.
 
 | Hardware | Status | Verified behavior and limitations |
 | --- | --- | --- |
@@ -21,7 +21,7 @@ A native AArch64 Linux port for the first-generation Sony Xperia 5 (Bahamut, Sna
 | [Audio and cellular](docs/hardware/audio-and-cellular.md) | △ | Speakers, headsets, DP audio, calls, SMS and VoLTE have working test cases. |
 | [Wireless, positioning and NFC](docs/hardware/wireless.md) | △ | Wi-Fi, Bluetooth and GNSS were tested. NFC tag discovery works; writing remains unverified. |
 | [Sensors and fingerprint](docs/hardware/sensors.md) | ✓ | Rotation, automatic brightness and fingerprint unlock were tested. |
-| [Cameras and video](docs/hardware/camera-and-video.md) | ✓ | All four cameras stream. H.264 hardware encode/decode passed a round-trip test. Camera color has not been professionally calibrated. |
+| [Cameras and video](docs/hardware/camera-and-video.md) | ✓ | The camera app works on the test device. H.264 hardware encode/decode passed a fresh round-trip test. Camera color has not been professionally calibrated. |
 
 [KVM compatibility notes](docs/hardware/virtualization.md)
 

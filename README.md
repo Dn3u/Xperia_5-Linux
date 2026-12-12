@@ -11,7 +11,7 @@
 
 ## 硬件状态
 
-✓ 有实机成功记录，△ 可用但有已知限制。
+✓ 有实机成功记录，△ 可用但有已知限制。以下状态以近期复查和设备使用确认记录为准。
 
 | 硬件 | 状态 | 验证与限制 |
 | --- | --- | --- |
@@ -21,7 +21,7 @@
 | [音频与蜂窝](docs/hardware/audio-and-cellular.md) | △ | 扬声器、耳机、DP 音频、通话、短信和 VoLTE 已有实测。 |
 | [无线、定位和 NFC](docs/hardware/wireless.md) | △ | Wi-Fi、蓝牙和 GNSS 已有实测，NFC 可寻卡。NFC 写入未验收。 |
 | [传感器与指纹](docs/hardware/sensors.md) | ✓ | 自动旋转、自动亮度及指纹解锁已实测。 |
-| [摄像头与视频](docs/hardware/camera-and-video.md) | ✓ | 四路相机可输出，H.264 硬件编解码已验证。相机尚未经过专业色彩调校。 |
+| [摄像头与视频](docs/hardware/camera-and-video.md) | ✓ | 相机可用，H.264 硬件编解码已复测。相机尚未经过专业色彩调校。 |
 
 [KVM 兼容性记录](docs/hardware/virtualization.md)
 
