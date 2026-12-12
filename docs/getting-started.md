@@ -14,20 +14,26 @@
 
 ## 2. 构建 initramfs、DTB、内核和模块
 
-在主仓库中生成 initramfs，使用绝对路径把文件交给内核配置。
+在主仓库中生成 initramfs，并从已在同一台手机上验证过的 Linux boot 模板提取内置的 Bahamut DTB。使用事先保存的模板 SHA-256。用于内部 UFS 启动的模板需要已实际从 UFS 启动。
 
 ```sh
 ./initramfs/build.sh /path/to/static-aarch64-busybox /path/to/xperia5-initramfs.cpio
+python3 tools/replace-linux-kernel.py \
+  --template /path/to/verified-linux-boot.img \
+  --template-sha256 <recorded-sha256> \
+  --extract-board-dtb \
+  --output /path/to/xperia5-board.dtb
 ```
 
-在内核仓库执行以下命令。先构建设备树是因为汇编源码需要把生成的 DTB 嵌入 Image。设置空的 LOCALVERSION 可避免在无标签的 Git 工作树中附加加号，保持模块版本为 6.18.64-Xperia5。
+在内核仓库使用新的 `out` 目录执行以下命令。内核会把该 DTB 嵌入 Image，保留已验收的 UFS 主控、PHY 和供电配置。直接用内核源码树生成的 Bahamut DTB 会沿用禁用的 UFS 节点。设置空的 LOCALVERSION 可避免在无标签的 Git 工作树中附加加号，保持模块版本为 6.18.64-Xperia5。
 
 ```sh
 export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION=
 make O=out xperia5_defconfig
 scripts/config --file out/.config --set-str INITRAMFS_SOURCE /path/to/xperia5-initramfs.cpio
 make O=out olddefconfig
-make O=out qcom/sm8150-sony-xperia-kumano-bahamut.dtb
+install -D -m 0644 /path/to/xperia5-board.dtb \
+  out/arch/arm64/boot/dts/qcom/sm8150-sony-xperia-kumano-bahamut.dtb
 make O=out -j14 Image modules
 make -s O=out kernelrelease
 make O=out INSTALL_MOD_PATH=/path/to/staged-modules INSTALL_MOD_STRIP=1 modules_install
@@ -37,7 +43,7 @@ make O=out INSTALL_MOD_PATH=/path/to/staged-modules INSTALL_MOD_STRIP=1 modules_
 
 ## 3. 制作本地 boot 镜像
 
-返回主仓库。验证模板时使用此前已经记录的校验值。以下工具仅替换原始 ARM64 Image，保留模板的 ramdisk、命令行、外部 DTB 和其他启动头信息。早期用户态本身已通过上一步嵌入新内核。
+返回主仓库，用同一模板制作镜像。工具会核对新内核的内置设备树与模板一致，再替换原始 ARM64 Image，保留模板的 ramdisk、命令行、外部 DTB 和其他启动头信息。早期用户态本身已通过上一步嵌入新内核。
 
 ```sh
 python3 tools/replace-linux-kernel.py \
