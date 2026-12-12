@@ -1,0 +1,234 @@
+--- a/configure
++++ b/configure
+@@ -3649,7 +3649,7 @@
+ hevc_vaapi_encoder_select="atsc_a53 cbs_h265 vaapi_encode"
+ hevc_vulkan_encoder_select="atsc_a53 cbs_h265 vulkan_encode"
+ hevc_v4l2m2m_decoder_deps="v4l2_m2m hevc_v4l2_m2m"
+-hevc_v4l2m2m_decoder_select="hevc_mp4toannexb_bsf"
++hevc_v4l2m2m_decoder_select="hevc_mp4toannexb_bsf cbs_h265 hevc_sei"
+ hevc_v4l2m2m_encoder_deps="v4l2_m2m hevc_v4l2_m2m"
+ mjpeg_cuvid_decoder_deps="cuvid"
+ mjpeg_qsv_decoder_select="qsvdec"
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -30,6 +30,7 @@
+ #include <linux/videodev2.h>
+ 
+ #include "libavcodec/avcodec.h"
++#include "h2645_sei.h"
+ #include "v4l2_context.h"
+ 
+ #define container_of(ptr, type, member) ({ \
+@@ -39,6 +40,19 @@
+ #define V4L_M2M_DEFAULT_OPTS \
+     { "num_output_buffers", "Number of buffers in the output context",\
+         OFFSET(num_output_buffers), AV_OPT_TYPE_INT, { .i64 = 16 }, 2, INT_MAX, FLAGS }
++
++enum { V4L2_HDR10_QUEUE_SIZE = 256 };
++
++typedef struct V4L2HDR10Metadata {
++    H2645SEIMasteringDisplay mastering;
++    H2645SEIContentLight content_light;
++} V4L2HDR10Metadata;
++
++typedef struct V4L2HDR10Frame {
++    uint64_t cookie;
++    int64_t pts;
++    V4L2HDR10Metadata metadata;
++} V4L2HDR10Frame;
+ 
+ typedef struct V4L2m2mContext {
+     char devname[PATH_MAX];
+@@ -60,6 +74,11 @@
+     /* null frame/packet received */
+     int draining;
+     AVPacket buf_pkt;
++
++    struct CodedBitstreamContext *hdr10_cbs;
++    uint64_t hdr10_cookie;
++    V4L2HDR10Metadata hdr10;
++    V4L2HDR10Frame hdr10_queue[V4L2_HDR10_QUEUE_SIZE];
+ 
+     /* Reference to a frame. Only used during encoding */
+     AVFrame *frame;
+--- a/libavcodec/v4l2_m2m.c
++++ b/libavcodec/v4l2_m2m.c
+@@ -36,6 +36,8 @@
+ #include "v4l2_context.h"
+ #include "v4l2_fmt.h"
+ #include "v4l2_m2m.h"
++#include "config_components.h"
++#include "cbs.h"
+ 
+ static inline int v4l2_splane_video(struct v4l2_capability *cap)
+ {
+@@ -259,6 +261,9 @@
+         close(s->fd);
+     av_frame_free(&s->frame);
+     av_packet_unref(&s->buf_pkt);
++#if CONFIG_HEVC_V4L2M2M_DECODER
++    ff_cbs_close(&s->hdr10_cbs);
++#endif
+ }
+ 
+ av_cold int ff_v4l2_m2m_codec_end(V4L2m2mPriv *priv)
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -30,6 +30,11 @@
+ #include "libavutil/mem.h"
+ #include "libavcodec/avcodec.h"
+ #include "decode.h"
++#include "config_components.h"
++#include "cbs.h"
++#include "cbs_sei.h"
++#include "hevc/hevc.h"
++#include "sei.h"
+ #include "v4l2_buffers.h"
+ #include "v4l2_fmt.h"
+ #include "v4l2_m2m.h"
+@@ -601,6 +606,110 @@
+     return ff_v4l2_buffer_enqueue(avbuf);
+ }
+ 
++#if CONFIG_HEVC_V4L2M2M_DECODER
++static int v4l2_parse_hdr10(V4L2m2mContext *s, const AVPacket *pkt,
++                            V4L2HDR10Metadata *hdr10)
++{
++    static const CodedBitstreamUnitType sei_types[] = {
++        HEVC_NAL_SEI_PREFIX, HEVC_NAL_SEI_SUFFIX,
++    };
++    CodedBitstreamFragment fragment = { 0 };
++    SEIRawMessage *message = NULL;
++    int ret;
++
++    if (!s->hdr10_cbs) {
++        ret = ff_cbs_init(&s->hdr10_cbs, AV_CODEC_ID_HEVC, s->avctx);
++        if (ret < 0)
++            return ret;
++        s->hdr10_cbs->decompose_unit_types = sei_types;
++        s->hdr10_cbs->nb_decompose_unit_types = FF_ARRAY_ELEMS(sei_types);
++    }
++
++    ret = ff_cbs_read_packet(s->hdr10_cbs, &fragment, pkt);
++    if (ret < 0)
++        goto end;
++
++    if (!ff_cbs_sei_find_message(s->hdr10_cbs, &fragment,
++                                 SEI_TYPE_MASTERING_DISPLAY_COLOUR_VOLUME, &message)) {
++        const SEIRawMasteringDisplayColourVolume *data = message->payload;
++        H2645SEIMasteringDisplay *mastering = &hdr10->mastering;
++
++        mastering->present = 1;
++        for (int i = 0; i < 3; i++) {
++            mastering->display_primaries[i][0] = data->display_primaries_x[i];
++            mastering->display_primaries[i][1] = data->display_primaries_y[i];
++        }
++        mastering->white_point[0] = data->white_point_x;
++        mastering->white_point[1] = data->white_point_y;
++        mastering->max_luminance = data->max_display_mastering_luminance;
++        mastering->min_luminance = data->min_display_mastering_luminance;
++    }
++
++    message = NULL;
++    if (!ff_cbs_sei_find_message(s->hdr10_cbs, &fragment,
++                                 SEI_TYPE_CONTENT_LIGHT_LEVEL_INFO, &message)) {
++        const SEIRawContentLightLevelInfo *data = message->payload;
++
++        hdr10->content_light = (H2645SEIContentLight) {
++            .present = 1,
++            .max_content_light_level = data->max_content_light_level,
++            .max_pic_average_light_level = data->max_pic_average_light_level,
++        };
++    }
++
++end:
++    ff_cbs_fragment_free(&fragment);
++    return ret == AVERROR(ENOMEM) ? ret : 0;
++}
++
++/* A copied V4L2 timestamp identifies the input access unit after frame reordering. */
++static int v4l2_enqueue_hdr10(V4L2m2mContext *s, V4L2Buffer *buffer, const AVPacket *pkt)
++{
++    V4L2HDR10Metadata metadata = s->hdr10;
++    uint64_t cookie = s->hdr10_cookie + 1;
++    int ret = v4l2_parse_hdr10(s, pkt, &metadata);
++
++    if (ret < 0)
++        return ret;
++
++    buffer->buf.timestamp.tv_sec = cookie / 1000000;
++    buffer->buf.timestamp.tv_usec = cookie % 1000000;
++    ret = ff_v4l2_buffer_enqueue(buffer);
++    if (ret < 0)
++        return ret;
++
++    s->hdr10 = metadata;
++    s->hdr10_cookie = cookie;
++    s->hdr10_queue[cookie % V4L2_HDR10_QUEUE_SIZE] = (V4L2HDR10Frame) {
++        .cookie = cookie,
++        .pts = pkt->pts,
++        .metadata = metadata,
++    };
++    return 0;
++}
++
++static int v4l2_attach_hdr10(V4L2m2mContext *s, const V4L2Buffer *buffer, AVFrame *frame)
++{
++    uint64_t cookie = (uint64_t)buffer->buf.timestamp.tv_sec * 1000000 +
++                      buffer->buf.timestamp.tv_usec;
++    const V4L2HDR10Frame *entry = &s->hdr10_queue[cookie % V4L2_HDR10_QUEUE_SIZE];
++
++    if (!cookie || entry->cookie != cookie) {
++        frame->pts = AV_NOPTS_VALUE;
++        return 0;
++    }
++    frame->pts = entry->pts;
++
++    H2645SEI sei = {
++        .mastering_display = entry->metadata.mastering,
++        .content_light = entry->metadata.content_light,
++    };
++
++    return ff_h2645_sei_to_frame(frame, &sei, AV_CODEC_ID_HEVC,
++                                s->avctx, NULL, 0, 0, 0);
++}
++#endif
++
+ int ff_v4l2_context_enqueue_packet(V4L2Context* ctx, const AVPacket* pkt)
+ {
+     V4L2m2mContext *s = ctx_to_m2mctx(ctx);
+@@ -622,6 +731,12 @@
+     ret = ff_v4l2_buffer_avpkt_to_buf(pkt, avbuf);
+     if (ret)
+         return ret;
++
++#if CONFIG_HEVC_V4L2M2M_DECODER
++    if (ctx->av_codec_id == AV_CODEC_ID_HEVC &&
++        (avbuf->buf.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_COPY)
++        return v4l2_enqueue_hdr10(s, avbuf, pkt);
++#endif
+ 
+     return ff_v4l2_buffer_enqueue(avbuf);
+ }
+@@ -643,7 +758,20 @@
+         return AVERROR(EAGAIN);
+     }
+ 
+-    return ff_v4l2_buffer_buf_to_avframe(frame, avbuf);
++    int ret = ff_v4l2_buffer_buf_to_avframe(frame, avbuf);
++
++#if CONFIG_HEVC_V4L2M2M_DECODER
++    V4L2m2mContext *s = ctx_to_m2mctx(ctx);
++
++    if (ret >= 0 && s->hdr10_cookie &&
++        (avbuf->buf.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_COPY) {
++        ret = v4l2_attach_hdr10(s, avbuf, frame);
++        if (ret < 0)
++            av_frame_unref(frame);
++    }
++#endif
++
++    return ret;
+ }
+ 
+ int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt)

@@ -1,0 +1,128 @@
+--- a/libavcodec/v4l2_fmt.c
++++ b/libavcodec/v4l2_fmt.c
+@@ -51,6 +51,9 @@
+     { AV_FMT(YUV410P),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YUV410) },
+     { AV_FMT(YUV410P),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YVU410) },
+     { AV_FMT(NV12),        AV_CODEC(RAWVIDEO),    V4L2_FMT(NV12) },
++#ifdef V4L2_PIX_FMT_P010
++    { AV_FMT(P010LE),      AV_CODEC(RAWVIDEO),    V4L2_FMT(P010) },
++#endif
+     { AV_FMT(NONE),        AV_CODEC(MJPEG),       V4L2_FMT(MJPEG) },
+     { AV_FMT(NONE),        AV_CODEC(MJPEG),       V4L2_FMT(JPEG) },
+ #ifdef V4L2_PIX_FMT_SRGGB8
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -338,6 +338,7 @@
+     switch (avbuf->context->av_pix_fmt) {
+     case AV_PIX_FMT_NV12:
+     case AV_PIX_FMT_NV21:
++    case AV_PIX_FMT_P010LE:
+         if (avbuf->num_planes > 1)
+             break;
+         frame->linesize[1] = avbuf->plane_info[0].bytesperline;
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -87,13 +87,15 @@
+     struct v4l2_format *fmt1 = &ctx->format;
+     int ret =  V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
+         fmt1->fmt.pix_mp.width != fmt2->fmt.pix_mp.width ||
+-        fmt1->fmt.pix_mp.height != fmt2->fmt.pix_mp.height
++        fmt1->fmt.pix_mp.height != fmt2->fmt.pix_mp.height ||
++        fmt1->fmt.pix_mp.pixelformat != fmt2->fmt.pix_mp.pixelformat
+         :
+         fmt1->fmt.pix.width != fmt2->fmt.pix.width ||
+-        fmt1->fmt.pix.height != fmt2->fmt.pix.height;
++        fmt1->fmt.pix.height != fmt2->fmt.pix.height ||
++        fmt1->fmt.pix.pixelformat != fmt2->fmt.pix.pixelformat;
+ 
+     if (ret)
+-        av_log(logger(ctx), AV_LOG_DEBUG, "%s changed (%dx%d) -> (%dx%d)\n",
++        av_log(logger(ctx), AV_LOG_DEBUG, "%s dimensions or format changed (%dx%d) -> (%dx%d)\n",
+             ctx->name,
+             v4l2_get_width(fmt1), v4l2_get_height(fmt1),
+             v4l2_get_width(fmt2), v4l2_get_height(fmt2));
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -54,6 +54,9 @@
+     atomic_uint refcount;
+     int reinit;
+ 
++    /* A stateful decoder has not yet published its first capture format. */
++    int initial_source_pending;
++
+     /* null frame/packet received */
+     int draining;
+     AVPacket buf_pkt;
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include <linux/videodev2.h>
++#include <poll.h>
+ #include <sys/ioctl.h>
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/pixdesc.h"
+@@ -34,6 +35,31 @@
+ #include "v4l2_m2m.h"
+ #include "v4l2_fmt.h"
+ 
++static int v4l2_wait_initial_source(V4L2m2mContext *s)
++{
++    struct pollfd pfd = { .fd = s->fd, .events = POLLPRI };
++    struct v4l2_event event = { 0 };
++    int ret;
++
++    do {
++        ret = poll(&pfd, 1, 100);
++    } while (ret < 0 && errno == EINTR);
++    if (ret < 0)
++        return AVERROR(errno);
++    if (!(pfd.revents & POLLPRI))
++        return AVERROR(EAGAIN);
++
++    ret = ioctl(s->fd, VIDIOC_DQEVENT, &event);
++    if (ret < 0)
++        return AVERROR(errno);
++    if (event.type != V4L2_EVENT_SOURCE_CHANGE ||
++        !(event.u.src_change.changes & V4L2_EVENT_SRC_CH_RESOLUTION))
++        return AVERROR(EAGAIN);
++
++    s->initial_source_pending = 0;
++    return 0;
++}
++
+ static int v4l2_try_start(AVCodecContext *avctx)
+ {
+     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
+@@ -54,6 +80,12 @@
+     if (capture->streamon)
+         return 0;
+ 
++    if (s->initial_source_pending) {
++        ret = v4l2_wait_initial_source(s);
++        if (ret < 0)
++            return ret;
++    }
++
+     /* 2. get the capture format */
+     capture->format.type = capture->type;
+     ret = ioctl(s->fd, VIDIOC_G_FMT, &capture->format);
+@@ -124,6 +156,8 @@
+     }
+ 
+     memset(&sub, 0, sizeof(sub));
++    s->initial_source_pending = ret == 0;
++
+     sub.type = V4L2_EVENT_EOS;
+     ret = ioctl(s->fd, VIDIOC_SUBSCRIBE_EVENT, &sub);
+     if (ret < 0)
+@@ -163,6 +197,8 @@
+ 
+     if (!s->draining) {
+         ret = v4l2_try_start(avctx);
++        if (ret == AVERROR(EAGAIN))
++            return ret;
+         if (ret) {
+             /* can't recover */
+             if (ret != AVERROR(ENOMEM))
