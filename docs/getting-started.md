@@ -1,13 +1,65 @@
-# 入门与内核构建
+# 从源码构建与启动
 
-本发布面向 Xperia 5 第一代 SOV41，主要验证 Arch Linux ARM 和 KDE Plasma。内核以 #796 实机源码为基线，移除了开发探针，并将板级 DTB 和 initramfs 改为本地构建输入。发布源码的构建验证与 #796 的实机测试是两个层次。
+## 适用范围
 
-完整内核位于 [独立仓库](https://github.com/Dn3u/Xperia_5-Kernel_6.18.64)。构建说明在其 README 中；本仓库的 [initramfs 源码](../initramfs) 包含启动、关机充电和 BusyBox 救援逻辑。构建 initramfs 需要 AArch64 交叉编译环境、cpio、readelf 和本地构建的静态 AArch64 BusyBox。
+主验证设备为 Xperia 5 第一代 SOV41（Bahamut，SM8150），运行 Arch Linux ARM 和 KDE Plasma。Linux 6.18.64 源码来自 [独立内核仓库](https://github.com/Dn3u/Xperia_5-Kernel_6.18.64)。源码以 #796 实机基线为基础，发布版移除了未启用的诊断代码和本机绝对路径。下列步骤面向开发者，覆盖本地构建和已有 Linux boot 模板的更新。若设备还没有经过验证的 Linux 启动环境，应先准备该机对应的原厂恢复方案。
+
+## 1. 准备输入
+
+- 两个仓库的源码，同一套 AArch64 交叉编译工具链，以及 make、cpio、readelf、Python 3、zstd、modinfo 和 depmod。
+- 自行构建的静态 AArch64 BusyBox，包含 initramfs 脚本使用的 mount、blkid、getty、switch_root 等组件。
+- 已经在同一台手机上启动过的 64 MiB Linux boot 镜像及事先保存的 SHA-256。原厂 Android boot 与带 AVB 尾部的镜像需要分别处理。
+- 能运行 AArch64 Linux 的根目录，包含可执行的 /sbin/init。当前验证的是 Arch Linux ARM，可以先在 microSD 上准备 ext4 或 Btrfs 根再测试。现有 UFS 中的数据和固件分区保持原样。
+- 可按需要准备本地 LineageOS 20 厂商文件和标准发行版软件包。见[软件包和固件](firmware-and-packages.md)。
+
+## 2. 构建 initramfs、DTB、内核和模块
+
+在主仓库中生成 initramfs，使用绝对路径把文件交给内核配置。
 
 ```sh
-./initramfs/build.sh /path/to/aarch64-static-busybox /path/to/xperia5-initramfs.cpio
+./initramfs/build.sh /path/to/static-aarch64-busybox /path/to/xperia5-initramfs.cpio
 ```
 
-使用 Arch Linux ARM 包管理器安装设备支持。先准备现有根文件系统、只读固件挂载、匹配内核版本的模块和回退镜像，再制作可启动镜像。Android boot 镜像的查看和封装工具位于 [tools](../tools)，其输入应取自本机已知可用的 boot 模板。SOV41 的 fastboot RAM 启动命令在实测中返回 unknown command。UFS 内部启动、microSD 启动及救援界面的状态见[存储与启动](hardware/storage-and-boot.md)。
+在内核仓库执行以下命令。先构建设备树是因为汇编源码需要把生成的 DTB 嵌入 Image。设置空的 LOCALVERSION 可避免在无标签的 Git 工作树中附加加号，保持模块版本为 6.18.64-Xperia5。
 
-启动镜像写入、A/B 槽和 userdata 具有设备相关性。发布仓库的构建过程不会自动对设备分区执行写入。
+```sh
+export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION=
+make O=out xperia5_defconfig
+scripts/config --file out/.config --set-str INITRAMFS_SOURCE /path/to/xperia5-initramfs.cpio
+make O=out olddefconfig
+make O=out qcom/sm8150-sony-xperia-kumano-bahamut.dtb
+make O=out -j14 Image modules
+make -s O=out kernelrelease
+make O=out INSTALL_MOD_PATH=/path/to/staged-modules INSTALL_MOD_STRIP=1 modules_install
+```
+
+预期内核版本为 6.18.64-Xperia5。启动镜像、模块以及[内核头](../packages/arch/xperia5-headers)应来自同一构建。生成包的步骤见[软件包和固件](firmware-and-packages.md)。
+
+## 3. 制作本地 boot 镜像
+
+返回主仓库。验证模板时使用此前已经记录的校验值。以下工具仅替换原始 ARM64 Image，保留模板的 ramdisk、命令行、外部 DTB 和其他启动头信息。早期用户态本身已通过上一步嵌入新内核。
+
+```sh
+python3 tools/replace-linux-kernel.py \
+  --template /path/to/verified-linux-boot.img \
+  --template-sha256 <recorded-sha256> \
+  --image /path/to/kernel/out/arch/arm64/boot/Image \
+  --output /path/to/xperia5-linux-boot.img
+```
+
+产物是本地文件。需由经过核对的 fastboot 流程选择 Linux 槽并执行写入。先核对机型、槽位、目标分区和回退镜像，写入另一个槽或把整盘镜像写入内部 userdata 都可能改变原有系统。SOV41 原厂 fastboot 曾拒绝 RAM 启动命令，应在确认回退路径后才做冷启动测试。本文没有给出可通用于不同槽布局的刷写命令。
+
+## 4. 验证启动与恢复
+
+启动后检查以下结果，再进入各硬件分项。
+
+```sh
+uname -r
+findmnt -n -o SOURCE,FSTYPE /
+lsblk -o NAME,TRAN,FSTYPE,PARTLABEL,MOUNTPOINTS
+systemctl --failed
+```
+
+UFS 的 Linux 根用 userdata 分区标签识别；microSD 和 USB 的查找次序见[启动与存储](hardware/storage-and-boot.md)。约 30 秒未找到根时可进入 BusyBox 救援。准备回退时保留原来能工作的 Linux boot 镜像，用相同设备和明确槽位恢复，并在系统启动后复核根分区、内核版本和所需服务。
+
+[两仓库目录索引](project-layout.md)列出了内核驱动、设备配置与包源码的对应位置。
