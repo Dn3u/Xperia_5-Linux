@@ -1,0 +1,34 @@
+#!/bin/bash
+set -euo pipefail
+
+runtime=${RUNTIME_DIRECTORY:?}
+sensor=xperia5-sensors.service
+proxy=iio-sensor-proxy.service
+
+case "${1:-}" in
+    prepare)
+        systemctl is-active --quiet "$sensor" || exit 0
+
+        touch "$runtime/sensor"
+        if systemctl is-active --quiet "$proxy"; then
+            touch "$runtime/proxy"
+            systemctl stop "$proxy"
+        fi
+        systemctl stop "$sensor"
+        echo 'Xperia 5 sensor services quiesced'
+        ;;
+    restore)
+        status=0
+        if test -e "$runtime/sensor"; then
+            systemctl start "$sensor" || status=1
+        fi
+        if test -e "$runtime/proxy"; then
+            systemctl restart "$proxy" || status=1
+        fi
+        if ((status == 0)) && test -e "$runtime/sensor"; then
+            echo 'Xperia 5 sensor services restored'
+        fi
+        exit "$status"
+        ;;
+    *) exit 2 ;;
+esac

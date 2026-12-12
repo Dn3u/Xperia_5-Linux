@@ -1,0 +1,18 @@
+[connection]
+id=Xperia USB
+uuid=5a1def76-fd2d-4019-a8ce-6f167cdb66a1
+type=ethernet
+interface-name=usb0
+autoconnect=true
+
+[ethernet]
+cloned-mac-address=stable
+
+[ipv4]
+method=manual
+address1=10.0.0.2/24
+never-default=true
+
+[ipv6]
+method=link-local
+never-default=true

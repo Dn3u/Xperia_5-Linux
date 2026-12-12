@@ -1,0 +1,76 @@
+pkgname=plasma-dialer
+pkgver=6.8.3
+pkgrel=2
+pkgdesc='KDE dialer and telephony services for ModemManager'
+arch=(aarch64 x86_64)
+url='https://apps.kde.org/plasma.dialer/'
+license=(GPL-2.0-or-later LGPL-2.0-or-later)
+depends=(callaudiod kconfig kcontacts kcoreaddons kcrash kdbusaddons ki18n kio
+         kirigami kirigami-addons knotifications kpeople kwindowsystem libphonenumber
+         modemmanager modemmanager-qt qt6-5compat qt6-base qt6-declarative
+         qt6-multimedia qt6-wayland wayland)
+makedepends=(cmake extra-cmake-modules gettext ninja pkgconf plasma-wayland-protocols)
+source=("https://download.kde.org/stable/plasma/$pkgver/$pkgname-$pkgver.tar.xz")
+sha256sums=('170ffe28efe3b0d21f71c81eb6e8e16d81c4a2c23fa28f6cbb3b4c6c2d882b46')
+
+build() {
+    cmake -S "$pkgname-$pkgver" -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=None \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DQT_MAJOR_VERSION=6 \
+        -DBUILD_TESTING=OFF \
+        -DMODEM_SUBSYSTEM=ModemManager \
+        -DDIALER_BUILD_SHELL_OVERLAY=ON
+    cmake --build build --parallel 14
+}
+
+package() {
+    local services="$pkgdir/usr/share/dbus-1/services"
+    local units="$pkgdir/usr/lib/systemd/user"
+    local daemon executable endpoint description primary
+    local -a endpoints
+
+    DESTDIR="$pkgdir" cmake --install build
+    rm "$pkgdir/usr/bin/plasma-dialer-fakeserver"
+    # Both upstream activation entries advertise the same unowned bus name.
+    rm "$services"/org.kde.{modemdaemon,telephony}.service
+    rm "$pkgdir"/etc/xdg/autostart/org.kde.{modem,telephony}.daemon.desktop
+    install -d "$units/graphical-session.target.wants"
+
+    for daemon in modem telephony; do
+        case "$daemon" in
+            modem)
+                executable=/usr/lib/libexec/modem-daemon
+                description='KDE modem daemon'
+                endpoints=(DeviceUtils CallUtils UssdUtils)
+                ;;
+            telephony)
+                executable=/usr/lib/libexec/kde-telephony-daemon
+                description='KDE telephony daemon'
+                endpoints=(DialerUtils ContactUtils CallHistoryDatabase)
+                ;;
+        esac
+        test -x "$pkgdir$executable"
+        primary="org.kde.telephony.${endpoints[0]}"
+        cat >"$units/kde-dialer-$daemon.service" <<EOF
+[Unit]
+Description=$description
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=$primary
+ExecStart=$executable
+EOF
+        ln -s "../kde-dialer-$daemon.service" \
+            "$units/graphical-session.target.wants/kde-dialer-$daemon.service"
+        for endpoint in "${endpoints[@]}"; do
+            cat >"$services/org.kde.telephony.$endpoint.service" <<EOF
+[D-BUS Service]
+Name=org.kde.telephony.$endpoint
+Exec=$executable
+SystemdService=kde-dialer-$daemon.service
+EOF
+        done
+    done
+}

@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+[ -n "${XDG_RUNTIME_DIR:-}" ] || exit 0
+grep -zFqx 'sony,bahamut-generic' /proc/device-tree/compatible 2>/dev/null || exit 0
+
+directory="$XDG_RUNTIME_DIR/dbus-1/services"
+target="$directory/org.mobian_project.CallAudio.service"
+[ ! -e "$target" ] || exit 0
+mkdir -p "$directory"
+temporary=$(mktemp "$directory/.xperia5-callaudio.XXXXXX")
+trap 'unlink "$temporary"' EXIT
+cat /usr/share/xperia5/voice/org.mobian_project.CallAudio.service > "$temporary"
+if ! ln -T "$temporary" "$target"; then
+    [ -e "$target" ]
+fi

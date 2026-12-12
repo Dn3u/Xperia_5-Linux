@@ -1,0 +1,441 @@
+#!/usr/bin/python
+"""Trusted ET580 worker for the Xperia 5 libfprint driver."""
+import argparse
+from contextlib import ExitStack, contextmanager
+import fcntl
+import mmap
+import os
+from pathlib import Path
+import pwd
+import secrets
+import signal
+import sqlite3
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+import et580_power as power
+import et580_tee as tee
+
+STATE = Path("/var/lib/xperia5-fingerprint")
+TA_STORE = b"/xperia5-fingerprint"
+KM_SIZE = 0xA000
+AUTH_PASSWORD = 1
+AUTH_FINGERPRINT = 2
+TOUCH_DOWN = 2
+
+
+def emit(*fields):
+    print(*fields, flush=True)
+
+
+@contextmanager
+def session(name, size):
+    with ExitStack() as cleanup:
+        fd = tee.open_qseecom()
+        cleanup.callback(os.close, fd)
+        request = bytearray(struct.pack("=QIi", size, 0, 0))
+        shm_fd = fcntl.ioctl(fd, tee.TEE_SHM_ALLOC, request)
+        cleanup.callback(os.close, shm_fd)
+        length, _, shm_id = struct.unpack("=QIi", request)
+        memory = cleanup.enter_context(mmap.mmap(shm_fd, length, flags=mmap.MAP_SHARED))
+        cleanup.callback(lambda: memory.__setitem__(slice(None), bytes(length)))
+        memory[:len(name)] = name
+        reply = tee.buffer_ioctl(fd, tee.TEE_OPEN_SESSION,
+                                 struct.pack("=32x6I", 0, 0, 0, 0, 0, 1),
+                                 [(tee.MEMREF_INPUT, 0, len(name), shm_id)])
+        session_id, status, origin = struct.unpack_from("=III", reply, 40)
+        if not session_id or status:
+            raise RuntimeError(f"TEE session unavailable ({status:#x}/{origin:#x})")
+        cleanup.callback(fcntl.ioctl, fd, tee.TEE_CLOSE_SESSION, struct.pack("=I", session_id))
+        yield fd, session_id, shm_id, memory
+
+
+def keymaster_call(channel, request):
+    fd, session_id, shm_id, memory = channel
+    response = len(request)
+    memory[:] = bytes(len(memory))
+    memory[:response] = request
+    ioctl_reply = tee.buffer_ioctl(fd, tee.TEE_INVOKE,
+                                      struct.pack("=6I", 0, session_id, 0, 0, 0, 2),
+                                      [(tee.MEMREF_INPUT, 0, response, shm_id),
+                                       (tee.MEMREF_OUTPUT, response, KM_SIZE - response, shm_id)])
+    status, origin = struct.unpack_from("=II", ioctl_reply, 12)
+    if status:
+        raise RuntimeError(f"Keymaster communication failed ({status:#x}/{origin:#x})")
+    return memoryview(memory)[response:KM_SIZE]
+
+
+def keymaster_payload(reply, expected):
+    status, offset, length = struct.unpack_from("<iII", reply)
+    if status or length != expected or not 12 <= offset <= len(reply) - length:
+        raise RuntimeError(f"Keymaster rejected the operation ({status})")
+    return reply[offset:offset + length]
+
+
+def init_keymaster(channel):
+    with keymaster_call(channel, struct.pack("<I", 0x200)) as reply:
+        if struct.unpack_from("<iIIII", reply) != (0, 4, 0, 4, 545):
+            raise RuntimeError("Unsupported Xperia 5 Keymaster version")
+    with keymaster_call(channel, struct.pack("<6I", 0x207, 4, 5, 4, 5, 0)) as reply:
+        if struct.unpack_from("<i", reply)[0]:
+            raise RuntimeError("Keymaster initialization failed")
+
+
+def valid_token(token, challenge, auth_type, sid=None):
+    if len(token) != 69 or token[0] or not any(token[37:]):
+        return False
+    token_challenge, user_sid = struct.unpack_from("<QQ", token, 1)
+    return (token_challenge == challenge and user_sid != 0
+            and (sid is None or sid == user_sid)
+            and struct.unpack_from(">I", token, 25)[0] == auth_type)
+
+
+@contextmanager
+def credential_db():
+    if (info := STATE.stat()).st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
+        raise RuntimeError("Fingerprint state directory must be private to root")
+    fd = os.open(STATE / "lock", os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        conn = sqlite3.connect(STATE / "credentials.db")
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS credential (
+                    account TEXT PRIMARY KEY, uid INTEGER NOT NULL,
+                    group_id INTEGER NOT NULL UNIQUE,
+                    password BLOB NOT NULL, handle BLOB NOT NULL)
+            """)
+            yield conn
+        finally:
+            conn.close()
+    finally:
+        os.close(fd)
+
+
+def open_group(conn, account, keymaster, *, create=False):
+    uid = pwd.getpwnam(account).pw_uid
+    row = conn.execute("SELECT uid, group_id, password, handle FROM credential WHERE account=?",
+                       (account,)).fetchone()
+    if row is not None:
+        stored_uid, group, password, handle = row
+        if stored_uid != uid or len(password) != 32 or len(handle) != 58:
+            raise RuntimeError("Fingerprint group belongs to a different or invalid account record")
+        return group, password, handle
+    if not create:
+        raise RuntimeError("Fingerprint group has not been enrolled")
+
+    group = (1 << 30) + secrets.randbelow(1 << 29)
+    while conn.execute("SELECT 1 FROM credential WHERE group_id=?", (group,)).fetchone():
+        group = (1 << 30) + secrets.randbelow(1 << 29)
+    password = secrets.token_bytes(32)
+    request = struct.pack("<8I", 0x1001, group, 0, 0, 0, 0, 32, len(password)) + password
+    with keymaster_call(keymaster, request) as reply, keymaster_payload(reply, 58) as handle_data:
+        handle = bytes(handle_data)
+    with conn:
+        conn.execute("INSERT INTO credential VALUES (?, ?, ?, ?, ?)", (account, uid, group, password, handle))
+    return group, password, handle
+
+
+def authorize_enrollment(channel, keymaster, group, password, handle):
+    challenge = secrets.randbits(64) or 1
+    sid = struct.unpack_from("<Q", handle, 1)[0]
+    request = struct.pack("<IIQ4I", 0x1002, group, challenge, 32, len(handle),
+                          32 + len(handle), len(password)) + handle + password
+    with keymaster_call(keymaster, request) as reply, keymaster_payload(reply, 69) as token:
+        if not valid_token(token, challenge, AUTH_PASSWORD, sid):
+            raise RuntimeError("Gatekeeper did not authorize enrollment")
+        tee.invoke_sensor(*channel, 31, data=token)
+    tee.invoke_sensor(*channel, 30, group, data=struct.pack("<Q", sid))
+
+
+class SensorSetupError(RuntimeError):
+    pass
+
+
+def read_hardware_id(channel):
+    try:
+        tee.invoke_sensor(*channel, tee.RBS_GET_HWID)
+    except tee.SensorCommandError as error:
+        if error.status == 0 and error.app_status == 99:
+            raise SensorSetupError("ET580 firmware could not read the hardware ID") from error
+        raise
+    return struct.unpack_from("<H", channel[3], tee.REPLY_A)[0]
+
+
+@contextmanager
+def reader_session():
+    with ExitStack() as cleanup:
+        enable = cleanup.enter_context(power.output(b"c440000.spmi:pmic@4:gpio@c000", 7, b"FP_LDO_EN"))
+        reset = cleanup.enter_context(power.output(b"3100000.pinctrl", 80, b"FP_RESET_N",
+                                                   active_low=True, value=True))
+        enable(True)
+        cleanup.callback(enable, False)
+        cleanup.callback(reset, True)
+        time.sleep(.010)
+        reset(False)
+        reset(True)
+        time.sleep(.030)
+        reset(False)
+        time.sleep(.020)
+        channel = cleanup.enter_context(session(tee.APP_NAME, tee.REPLY_B + tee.REPLY_SIZE))
+        keymaster = cleanup.enter_context(session(b"keymaster64\0", KM_SIZE))
+        irq = tee.open_gpio_irq()
+        cleanup.callback(os.close, irq)
+        if read_hardware_id(channel) != 0x0603:
+            try:
+                tee.invoke_sensor(*channel, tee.RBS_OPEN_SPI)
+                try:
+                    if read_hardware_id(channel) != 0x0603:
+                        raise SensorSetupError("ET580 hardware ID not found")
+                finally:
+                    tee.invoke_sensor(*channel, tee.RBS_CLOSE_SPI)
+            except RuntimeError as error:
+                raise SensorSetupError("ET580 hardware ID not found after reopening SPI") from error
+        init_keymaster(keymaster)
+        yield channel, keymaster, irq, cleanup
+
+
+def restart_trusted_application():
+    subprocess.run(
+        ["/usr/bin/systemctl", "stop", "xperia5-et580-loader.service",
+         "xperia5-et580-rpmb.service"],
+        check=True, timeout=16, stdin=subprocess.DEVNULL,
+    )
+    for delay in (1, 2, 4):
+        # Secure world may reject an immediate reload following teardown.
+        time.sleep(delay)
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "start", "xperia5-et580-loader.service"],
+            timeout=16, stdin=subprocess.DEVNULL,
+        )
+        if result.returncode == 0:
+            return
+    result.check_returncode()
+
+
+@contextmanager
+def reader(conn, account, *, create=False):
+    with ExitStack() as cleanup:
+        try:
+            active = cleanup.enter_context(ready_session(conn, account, create=create))
+        except (SensorSetupError, FileNotFoundError) as error:
+            if isinstance(error, FileNotFoundError):
+                if not Path("/dev/xperia5-et580-tee").is_char_device():
+                    raise
+                loader = subprocess.run(
+                    ["/usr/bin/systemctl", "is-active", "--quiet", "xperia5-et580-loader.service"],
+                    timeout=4, stdin=subprocess.DEVNULL,
+                )
+                if loader.returncode == 0:
+                    raise
+            print(f"Recovering ET580 after setup failure: {error}", file=sys.stderr, flush=True)
+            # Restart the QSEE listeners and their dependent application together.
+            # reader_session has already released its TEE and GPIO handles.
+            restart_trusted_application()
+            active = cleanup.enter_context(ready_session(conn, account, create=create))
+        yield active
+
+
+def init_sensor(channel, keymaster, group, cleanup):
+    tee.invoke_sensor(*channel, tee.RBS_SET_DATA_PATH, 1, data=TA_STORE + b"/common")
+    cleanup.callback(tee.invoke_sensor, *channel, tee.RBS_UNINIT_SDK)
+    with keymaster_call(keymaster, struct.pack("<II", 0x205, 2)) as reply:
+        with keymaster_payload(reply, 0x98) as material:
+            tee.invoke_sensor(*channel, 0, data=material)
+    keymaster[3][:] = bytes(len(keymaster[3]))
+    try:
+        tee.invoke_sensor(*channel, tee.RBS_INIT_SENSOR)
+    except tee.SensorCommandError as error:
+        if error.status == 0 and error.app_status == 99:
+            raise SensorSetupError("ET580 firmware could not initialize the sensor") from error
+        raise
+    cleanup.callback(tee.invoke_sensor, *channel, tee.RBS_UNINIT_SENSOR)
+    tee.invoke_sensor(*channel, tee.RBS_INIT_ALGORITHM)
+    cleanup.callback(tee.invoke_sensor, *channel, tee.RBS_UNINIT_ALGORITHM)
+    tee.invoke_sensor(*channel, tee.RBS_CALIBRATE)
+    group_path = TA_STORE + b"/users/" + str(group).encode()
+    tee.invoke_sensor(*channel, tee.RBS_SET_USER_DATA_PATH, group, data=group_path)
+
+
+@contextmanager
+def ready_session(conn, account, *, create=False):
+    with reader_session() as (channel, keymaster, irq, cleanup):
+        credentials = None
+        if account is not None:
+            credentials = open_group(conn, account, keymaster, create=create)
+            init_sensor(channel, keymaster, credentials[0], cleanup)
+        yield channel, keymaster, irq, credentials
+
+
+def print_ids(channel, group):
+    tee.invoke_sensor(*channel, tee.RBS_GET_ENROLLED_COUNT, reply_size=4)
+    count, = struct.unpack_from("<I", channel[3], tee.REPLY_A)
+    if count == 0:
+        return set()
+    tee.invoke_sensor(*channel, 22, group, reply_size=24)
+    *ids, listed = struct.unpack_from("<6I", channel[3], tee.REPLY_A)
+    selected = set(ids[:listed])
+    if (listed != count or listed > len(ids) or len(selected) != count or
+            not selected.isdisjoint((0, 0xFFFFFFFF, 0xA5A5A5A5))):
+        raise RuntimeError("TEE reported an invalid fingerprint list")
+    return selected
+
+
+def touch(channel, irq, deadline):
+    tee.invoke_sensor(*channel, 23, 1)
+    armed = time.monotonic_ns()
+    emit("READY")
+    while (remaining := deadline - time.monotonic()) > 0:
+        event = tee.wait_for_edge(irq, remaining)
+        if event is None:
+            break
+        timestamp, edge = event
+        if edge != TOUCH_DOWN or timestamp < armed:
+            continue
+        if timestamp - armed < 300_000_000:
+            tee.sensor_status(*channel, tee.RBS_CAPTURE_FRAME)
+            tee.wait_for_release(channel, min(deadline, time.monotonic() + 5))
+            tee.invoke_sensor(*channel, 23, 1)
+            armed = time.monotonic_ns()
+            continue
+        emit("TOUCH")
+        quality = tee.sensor_status(*channel, tee.RBS_CAPTURE_FRAME)
+        for _ in range(3):
+            if quality not in (7, 8, 9):
+                break
+            tee.invoke_sensor(*channel, 23, 2)
+            tee.invoke_sensor(*channel, tee.RBS_CLOSE_SPI)
+            time.sleep(.150)
+            tee.invoke_sensor(*channel, tee.RBS_OPEN_SPI)
+            time.sleep(.010)
+            tee.invoke_sensor(*channel, 23, 1)
+            time.sleep(.150)
+            quality = tee.sensor_status(*channel, tee.RBS_CAPTURE_FRAME)
+        return quality
+    raise TimeoutError("Fingerprint touch timed out")
+
+
+def enroll(channel, keymaster, irq, group, password, handle):
+    authorize_enrollment(channel, keymaster, group, password, handle)
+    previous = print_ids(channel, group)
+    if len(previous) >= 5:
+        raise RuntimeError("Fingerprint storage is full")
+    percentage = 0
+    deadline = time.monotonic() + 285
+    tee.invoke_sensor(*channel, 11)
+    try:
+        while percentage < 100:
+            quality = touch(channel, irq, min(deadline, time.monotonic() + 65))
+            if quality == 0:
+                tee.invoke_sensor(*channel, 12, 1, reply_size=32)
+                result, progress = struct.unpack_from("<Ii", channel[3], tee.REPLY_A)
+                if not percentage <= progress <= 100 or result not in (0, 1, 3, 7, 8, 9, 10):
+                    raise RuntimeError("TEE reported invalid enrollment progress")
+                if progress > percentage:
+                    percentage = progress
+                    emit("PROGRESS", percentage)
+                else:
+                    emit("RETRY", result)
+            else:
+                emit("RETRY", quality)
+            if percentage == 100:
+                break
+            tee.wait_for_release(channel, min(deadline, time.monotonic() + 5))
+            tee.invoke_sensor(*channel, tee.RBS_OPEN_SPI)
+            try:
+                tee.invoke_sensor(*channel, tee.RBS_CALIBRATE)
+                tee.invoke_sensor(*channel, 12, 2, reply_size=32)
+            finally:
+                tee.invoke_sensor(*channel, tee.RBS_CLOSE_SPI)
+    finally:
+        tee.invoke_sensor(*channel, 13)
+    ident = secrets.randbelow(0x7ffffffe) + 1
+    while ident in previous:
+        ident = secrets.randbelow(0x7ffffffe) + 1
+    tee.invoke_sensor(*channel, 14, group, finger_id=ident)
+    if print_ids(channel, group) != previous | {ident}:
+        raise RuntimeError("Saved fingerprint could not be verified")
+    emit("ENROLLED", ident)
+
+
+def identify(channel, irq, group, candidates):
+    if not candidates or not candidates.issubset(print_ids(channel, group)):
+        raise RuntimeError("Requested fingerprint is missing from the TEE")
+    deadline = time.monotonic() + 25
+    tee.invoke_sensor(*channel, 15)
+    try:
+        while True:
+            quality = touch(channel, irq, deadline)
+            if quality in (0, 12):
+                break
+            emit("RETRY", quality)
+            tee.wait_for_release(channel, min(deadline, time.monotonic() + 5))
+        challenge = secrets.randbits(64) or 1
+        tee.invoke_sensor(*channel, 16, group, data=struct.pack("<Q", challenge), reply_size=128, finger_id=1)
+        memory = channel[3]
+        match_id, status, _, length = struct.unpack_from("<4I", memory, tee.REPLY_A)
+        start = tee.REPLY_A + 16
+        if (status in (1, 2) and match_id and length == 69 and
+                valid_token(memory[start:start + 69], challenge, AUTH_FINGERPRINT)):
+            if match_id in candidates:
+                emit("MATCH", match_id)
+            else:
+                emit("NO_MATCH")
+        elif status == 0 and match_id == 0 and length == 0:
+            emit("NO_MATCH")
+        else:
+            raise RuntimeError("Invalid fingerprint identification response")
+    finally:
+        tee.invoke_sensor(*channel, 17)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("probe", "enroll", "identify", "delete"))
+    parser.add_argument("account", nargs="?")
+    parser.add_argument("ids", nargs="*", type=int)
+    args = parser.parse_args()
+    expected_id_count = {"probe": (0, 0), "enroll": (0, 0), "delete": (1, 1), "identify": (1, 5)}
+    minimum, maximum = expected_id_count[args.action]
+    if ((args.action == "probe") != (args.account is None) or
+            not minimum <= len(args.ids) <= maximum or
+            any(not 0 < ident < 0xffffffff for ident in args.ids)):
+        parser.error("Invalid fingerprint operation arguments")
+    os.umask(0o077)
+    with credential_db() as conn, reader(conn, args.account, create=args.action == "enroll") as active:
+        channel, keymaster, irq, credentials = active
+        if args.action == "probe":
+            emit("AVAILABLE")
+            return
+        group, password, handle = credentials
+        if args.action == "enroll":
+            enroll(channel, keymaster, irq, group, password, handle)
+        elif args.action == "identify":
+            try:
+                identify(channel, irq, group, set(args.ids))
+            except (TimeoutError, tee.UnusableSensorStatus):
+                emit("RETRY_SCAN")
+        else:
+            ident = args.ids[0]
+            if ident in print_ids(channel, group):
+                tee.invoke_sensor(*channel, 21, group, finger_id=ident)
+                if ident in print_ids(channel, group):
+                    raise RuntimeError("TEE did not delete the fingerprint")
+            emit("DELETED")
+
+
+def cancel(signum, _frame):
+    signal.signal(signum, signal.SIG_IGN)
+    raise InterruptedError("Fingerprint operation cancelled")
+
+
+if __name__ == "__main__":
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, cancel)
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
+        raise SystemExit(str(error)) from None

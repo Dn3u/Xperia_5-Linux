@@ -1,0 +1,116 @@
+--- a/q6voiced.c
++++ b/q6voiced.c
+@@ -1,11 +1,20 @@
+ // SPDX-License-Identifier: MIT
+ #include <stdbool.h>
++#include <signal.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <dbus/dbus.h>
+ #include <string.h>
+ #include <alsa/asoundlib.h>
+ 
++static volatile sig_atomic_t stopping;
++
++static void stop(int signal_number)
++{
++	(void)signal_number;
++	stopping = 1;
++}
++
+ enum call_route {
+ 	CALL_BUILTIN,
+ 	CALL_HEADPHONES,
+@@ -22,6 +31,8 @@
+ 	enum call_route route;
+ 	enum call_route requested_route;
+ 	bool call_active;
++	bool headset_gain_changed;
++	long headset_gain_saved;
+ };
+ 
+ static int start_hostless_pcm(snd_pcm_t *pcm)
+@@ -140,6 +151,44 @@
+ 	return snd_ctl_elem_value_get_boolean(elem, 0);
+ }
+ 
++/* Use the Sony voice-headset-mic ADC2 setting while that route is active. */
++static void set_headset_gain(struct q6voiced *v, bool active)
++{
++	const long voice_gain = 13;
++	snd_ctl_elem_value_t *elem;
++	long current;
++	int result;
++
++	if (active == v->headset_gain_changed)
++		return;
++
++	snd_ctl_elem_value_alloca(&elem);
++	snd_ctl_elem_value_set_interface(elem, SND_CTL_ELEM_IFACE_MIXER);
++	snd_ctl_elem_value_set_name(elem, "ADC2 Volume");
++	result = snd_ctl_elem_read(v->routing, elem);
++	if (result < 0)
++		goto error;
++	current = snd_ctl_elem_value_get_integer(elem, 0);
++
++	if ((active && current < voice_gain) || (!active && current == voice_gain)) {
++		snd_ctl_elem_value_set_integer(elem, 0,
++					      active ? voice_gain : v->headset_gain_saved);
++		result = snd_ctl_elem_write(v->routing, elem);
++		if (result < 0)
++			goto error;
++		v->headset_gain_saved = current;
++		v->headset_gain_changed = active;
++	} else if (!active) {
++		/* Keep an intervening adjustment made through the mixer. */
++		v->headset_gain_changed = false;
++	}
++	return;
++
++error:
++	fprintf(stderr, "Could not update headset call mic gain: %s.\n",
++		snd_strerror(result));
++}
++
+ static int select_route(struct q6voiced *v, enum call_route route)
+ {
+ 	static const char *const controls[] = {
+@@ -155,6 +204,7 @@
+ 
+ 	if (route == CALL_HOST_PROXY) {
+ 		/* The separate hostless PCM owns the DSP route, not these mixers. */
++		set_headset_gain(v, false);
+ 		v->route = route;
+ 		return 0;
+ 	}
+@@ -171,6 +221,7 @@
+ 		}
+ 	}
+ 
++	set_headset_gain(v, headset);
+ 	v->route = route;
+ 	return 0;
+ }
+@@ -387,8 +438,11 @@
+ 	if (route_card && snd_ctl_open(&v.routing, route_card, 0) < 0)
+ 		fprintf(stderr, "Cannot open ALSA voice routing controls.\n");
+ 
+-	// Loop listening for signals being emmitted
+-	while (dbus_connection_read_write(conn, v.routing && v.call_active ? 200 : -1)) {
++	const struct sigaction action = { .sa_handler = stop };
++	sigaction(SIGINT, &action, NULL);
++	sigaction(SIGTERM, &action, NULL);
++
++	while (!stopping && dbus_connection_read_write(conn, v.routing && v.call_active ? 200 : 1000)) {
+ 		// We need to process all received messages
+ 		while ((msg = dbus_connection_pop_message(conn))) {
+ 			handle_signal(&v, msg, &err);
+@@ -404,6 +458,8 @@
+ 
+ 	call_close(&v);
+ 	if (v.routing)
++		set_headset_gain(&v, false);
++	if (v.routing)
+ 		snd_ctl_close(v.routing);
+ 	return 0;
+ }

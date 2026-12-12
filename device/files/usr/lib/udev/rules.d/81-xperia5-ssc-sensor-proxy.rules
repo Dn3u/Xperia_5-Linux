@@ -1,0 +1,4 @@
+# Xperia 5 SSC sensors and screen-relative accelerometer orientation.
+ACTION!="remove", SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp", TEST=="/sys/firmware/devicetree/base/reserved-memory/sdsp-fastrpc-pool/no-map", ENV{IIO_SENSOR_PROXY_TYPE}="ssc-light ssc-compass ssc-accel ssc-proximity", ENV{ACCEL_MOUNT_MATRIX}="-1,0,0;0,-1,0;0,0,1"
+# Use the front SSC light sensor for the desktop. Keep the rear camera sensor in IIO.
+ACTION!="remove", SUBSYSTEM=="iio", KERNEL=="iio:device*", ATTR{name}=="tcs3400", TEST=="/sys/firmware/devicetree/base/reserved-memory/sdsp-fastrpc-pool/no-map", ENV{IIO_SENSOR_PROXY_TYPE}=""

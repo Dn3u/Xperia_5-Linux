@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Capture a JPEG or MP4 from an Xperia 5 libcamera device."""
+import argparse
+import os
+from pathlib import Path
+import signal
+import tempfile
+from time import monotonic
+
+import gi
+
+gi.require_version("Gst", "1.0")
+from gi.repository import GLib, Gst
+
+CAMERAS = {
+    "main": ("/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a", 4024, 3024),
+    "tele": ("/base/soc@0/cci@ac4a000/i2c-bus@1/camera@2d", 4024, 3024),
+    "ultrawide": ("/base/soc@0/cci@ac4b000/i2c-bus@1/camera@10", 4200, 3120),
+    "front": ("/base/soc@0/cci@ac4b000/i2c-bus@0/camera@10", 3256, 2448),
+}
+ROTATIONS = {0: "identity", 90: "90r", 180: "180", 270: "90l"}
+PHOTO_SETTLE_FRAMES = 24
+AUTOFOCUS_SETTLE_SECONDS = {"main": 6, "tele": 8}
+VIDEO_SIZES = {"720p": (1280, 720), "1080p": (1920, 1080)}
+
+
+PREVIEW = (
+    "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream "
+    "! videorate drop-only=true ! video/x-raw,framerate=12/1 "
+    "! videoscale add-borders=true ! videoconvert "
+    "! video/x-raw,format=RGBx,width=320,height=240,pixel-aspect-ratio=1/1 "
+    "! fdsink fd=1 sync=false"
+)
+
+
+def remove_encoded_orientation(_pad, info):
+    event = info.get_event()
+    if event.type != Gst.EventType.TAG:
+        return Gst.PadProbeReturn.OK
+
+    tags = event.parse_tag()
+    if tags.get_tag_size(Gst.TAG_IMAGE_ORIENTATION) == 0:
+        return Gst.PadProbeReturn.OK
+
+    # The rotation and mirroring are already applied to the pixels before encoding.
+    outgoing = tags.copy()
+    outgoing.remove_tag(Gst.TAG_IMAGE_ORIENTATION)
+    if outgoing.is_empty():
+        return Gst.PadProbeReturn.DROP
+    replacement = Gst.Event.new_tag(outgoing)
+    replacement.set_seqnum(event.get_seqnum())
+    info.set_event(replacement)
+    return Gst.PadProbeReturn.OK
+
+
+def pipeline_for(args, output):
+    camera, width, height = CAMERAS[args.camera]
+    rotation = f"videoflip video-direction={ROTATIONS[args.rotate]}"
+    if args.mirror:
+        rotation += " ! videoflip video-direction=horiz"
+    if args.mode == "preview":
+        description = (
+            "libcamerasrc name=sensor ! video/x-raw,format=RGBA,width=640,height=480 "
+            f"! {rotation} ! {PREVIEW}"
+        )
+    elif args.mode == "photo":
+        description = (
+            f"libcamerasrc name=sensor ! video/x-raw,format=RGBA,width={width},height={height} "
+            f"! identity name=settle ! {rotation} ! videoconvert ! jpegenc quality=95 snapshot=true "
+            "! filesink name=output"
+        )
+    else:
+        width, height = VIDEO_SIZES[args.size]
+        description = (
+            "mp4mux name=mux ! filesink name=output "
+            f"libcamerasrc name=sensor ! video/x-raw,format=RGBA,width={width},height={height} "
+            "! queue max-size-buffers=4 max-size-bytes=0 max-size-time=0 leaky=downstream "
+            f"! videorate ! video/x-raw,framerate=30/1 ! {rotation} ! tee name=picture "
+            "picture. ! queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 "
+            "! videoconvert ! video/x-raw,format=I420 "
+            "! openh264enc complexity=low bitrate=3000000 gop-size=30 "
+            "! h264parse ! queue name=encoded_video ! mux.video_0"
+        )
+        if args.preview:
+            description += f" picture. ! {PREVIEW}"
+        if args.audio:
+            description += (
+                " pulsesrc ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000 "
+                "! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=1 "
+                "! fdkaacenc bitrate=96000 ! aacparse ! queue ! mux.audio_0"
+            )
+
+    pipeline = Gst.parse_launch(description)
+    sensor = pipeline.get_by_name("sensor")
+    sensor.set_property("camera-name", camera)
+    if args.camera in AUTOFOCUS_SETTLE_SECONDS:
+        Gst.util_set_object_arg(sensor, "af-mode", "continuous")
+    if output is not None:
+        pipeline.get_by_name("output").set_property("location", str(output))
+    if args.mode == "record":
+        mux_input = pipeline.get_by_name("encoded_video").get_static_pad("src")
+        mux_input.add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, remove_encoded_orientation)
+    if args.mode == "photo":
+        def settle(pad, info):
+            nonlocal first_frame, seen
+            now = monotonic()
+            if first_frame is None:
+                first_frame = now
+            seen += 1
+            if seen <= PHOTO_SETTLE_FRAMES or now - first_frame < autofocus_settle:
+                return Gst.PadProbeReturn.DROP
+            return Gst.PadProbeReturn.REMOVE
+
+        autofocus_settle = AUTOFOCUS_SETTLE_SECONDS.get(args.camera, 0)
+        first_frame = None
+        seen = 0
+        pad = pipeline.get_by_name("settle").get_static_pad("src")
+        pad.add_probe(Gst.PadProbeType.BUFFER, settle)
+    return pipeline
+
+
+def capture(pipeline, duration):
+    stop_requested = False
+    stopping_since = None
+
+    def stop(signum, frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, stop)
+    bus = pipeline.get_bus()
+    if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+        raise RuntimeError("The capture pipeline could not start")
+    started = monotonic()
+    try:
+        while True:
+            message = bus.timed_pop_filtered(Gst.SECOND // 4, Gst.MessageType.ERROR | Gst.MessageType.EOS)
+            if message is not None:
+                if message.type == Gst.MessageType.EOS:
+                    return
+                error, _ = message.parse_error()
+                raise RuntimeError(error.message)
+
+            now = monotonic()
+            if stopping_since is not None and now - stopping_since > 15:
+                raise RuntimeError("The output did not finalize")
+            if stopping_since is None and (stop_requested or (duration and now - started >= duration)):
+                stopping_since = now
+                if not pipeline.send_event(Gst.Event.new_eos()):
+                    raise RuntimeError("The capture pipeline did not accept the stop request")
+    finally:
+        pipeline.set_state(Gst.State.NULL)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("preview", "photo", "record"))
+    parser.add_argument("output", nargs="?", type=Path)
+    parser.add_argument("--camera", choices=CAMERAS, default="main")
+    parser.add_argument("--rotate", type=int, choices=ROTATIONS, required=True,
+                        help="clockwise rotation to apply to the native image")
+    parser.add_argument("--mirror", action="store_true", help="mirror the saved image horizontally")
+    parser.add_argument("--audio", action="store_true", help="record the desktop microphone")
+    parser.add_argument("--preview", action="store_true", help="write 320×240 RGBx preview frames to stdout")
+    parser.add_argument("--size", choices=VIDEO_SIZES, default="720p")
+    parser.add_argument("--duration", type=float, help="automatically stop a video recording after this many seconds")
+    args = parser.parse_args()
+    if args.mode != "record" and (args.audio or args.preview or args.duration is not None):
+        parser.error("--audio, --preview and --duration apply to recording")
+    if (args.mode == "preview") != (args.output is None):
+        parser.error("an output path is required for photo and record only")
+    if args.duration is not None and not 0 < args.duration < float("inf"):
+        parser.error("--duration must be a finite positive number")
+
+    Gst.init(None)
+    try:
+        if args.mode == "preview":
+            capture(pipeline_for(args, None), None)
+            return
+        output = args.output.absolute()
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(output)
+        with tempfile.TemporaryDirectory(prefix=".x5-capture-", dir=output.parent) as temp:
+            temporary = Path(temp) / ("capture.jpg" if args.mode == "photo" else "capture.mp4")
+            capture(pipeline_for(args, temporary), args.duration)
+            if not temporary.is_file() or temporary.stat().st_size == 0:
+                raise RuntimeError("No image or video was captured")
+            # Do not replace a file created by another process while we recorded.
+            os.link(temporary, output)
+        if not args.preview:
+            print(output)
+    except (GLib.Error, OSError, RuntimeError) as error:
+        parser.exit(1, f"{error}\n")
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,49 @@
+libcamera: software_isp: keep EGL exposure metering consistent across output sizes
+
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -332,26 +332,17 @@
+ 	outputSize_ = outputCfg.size;
+ 	nativeOutputSize_ = outSizeRange.max;
+ 
+-	window_.x = ((inputCfg.size.width - outputCfg.size.width) / 2) &
+-		    ~(inputConfig_.patternSize.width - 1);
+-	window_.y = ((inputCfg.size.height - outputCfg.size.height) / 2) &
+-		    ~(inputConfig_.patternSize.height - 1);
+-	window_.width = outputCfg.size.width;
+-	window_.height = outputCfg.size.height;
+-
+-	/*
+-	 * Statistics receive the full mapped Bayer frame, so keep the
+-	 * centered window's offset within the input buffer.
+-	 */
+-	stats_->setWindow(window_);
+-
+-	/*
+-	 * The output is a scaled view of the Bayer frame, independent of the
+-	 * preview resolution. Sample a fixed central area for white balance.
++	/*
++	 * Meter a fixed fraction of the visible Bayer image. Output pixel
++	 * dimensions alone describe the same view at several scales and
++	 * would move exposure metering from the center to the full frame.
+ 	 */
+ 	const Size visible = (outputSize_ / outputScale()).boundedTo(inputCfg.size);
++	const Point center(visible.width / 2, visible.height / 2);
++	const Size meterSize = (visible / 6.0f).expandedTo(inputConfig_.patternSize);
+ 	const Size awbSize = (visible / 10.0f).expandedTo(inputConfig_.patternSize);
+-	stats_->setAwbWindow(awbSize.centeredTo(Point(visible.width / 2, visible.height / 2)));
++	stats_->setWindow(meterSize.centeredTo(center));
++	stats_->setAwbWindow(awbSize.centeredTo(center));
+ 
+ 	inputBufferCount_ = inputCfg.bufferCount;
+ 	outputBufferCount_ = outputCfg.bufferCount;
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -113,7 +113,6 @@
+ 	GLint contrastExpUniformDataIn_;
+ 
+ 	Size nativeOutputSize_;
+-	Rectangle window_;
+ 	std::unique_ptr<SwStatsCpu> stats_;
+ 	eGL egl_;
+ 	uint32_t width_;

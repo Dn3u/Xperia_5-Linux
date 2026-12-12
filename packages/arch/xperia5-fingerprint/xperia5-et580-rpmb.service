@@ -1,0 +1,22 @@
+[Unit]
+Description=Xperia 5 ET580 trusted application listeners
+RequiresMountsFor=/run/xperia5-firmware/vendor-b
+Conflicts=qsee-supplicant.service
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/xperia5-fingerprint/start-rpmb-listener
+StateDirectory=xperia5-fingerprint xperia5-fingerprint/tee
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=12s
+TimeoutStopSec=15s
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX

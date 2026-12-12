@@ -1,0 +1,19 @@
+[Unit]
+Description=Xperia 5 Snapdragon sensor service
+After=systemd-udevd.service
+RequiresMountsFor=/run/xperia5-firmware/modem
+ConditionPathExists=/sys/firmware/devicetree/base/reserved-memory/sdsp-fastrpc-pool/no-map
+
+[Service]
+Type=notify
+NotifyAccess=all
+Environment=X5_SENSOR_ASSETS=/usr/share/xperia5/sensors
+RuntimeDirectory=xperia5-sensors
+RuntimeDirectoryMode=0700
+ExecStart=/usr/libexec/xperia5-sensors
+KillMode=mixed
+TimeoutStartSec=30
+TimeoutStopSec=70
+
+[Install]
+WantedBy=multi-user.target

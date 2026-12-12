@@ -1,0 +1,22 @@
+pkgname=xperia5-kinfocenter
+pkgver=1
+pkgrel=1
+pkgdesc='Linux memory information for KDE on Sony Xperia 5'
+arch=(any)
+license=('MIT')
+depends=(kinfocenter dmidecode procps-ng systemd)
+source=('org.kde.kinfocenter.dmidecode.service'
+        'xperia5-kinfocenter-memory.service'
+        'xperia5-kinfocenter-memory')
+sha256sums=('71b5097c25e70159e7b0d9d64bf4341a8167678a28a0374a11a6421697b21dc7'
+            '83aa87a7dc8a132f627720b00a0e844608df1116d8b9672bb7005ffbd916550f'
+            'f4d9e25dd3b2238f32f44d77058dffc380305b32a75fa9aa3dabb70b94b3e58a')
+
+package() {
+    install -Dm0644 "$srcdir/org.kde.kinfocenter.dmidecode.service" \
+        "$pkgdir/etc/dbus-1/system-services/org.kde.kinfocenter.dmidecode.service"
+    install -Dm0644 "$srcdir/xperia5-kinfocenter-memory.service" \
+        "$pkgdir/usr/lib/systemd/system/xperia5-kinfocenter-memory.service"
+    install -Dm0755 "$srcdir/xperia5-kinfocenter-memory" \
+        "$pkgdir/usr/libexec/xperia5-kinfocenter-memory"
+}

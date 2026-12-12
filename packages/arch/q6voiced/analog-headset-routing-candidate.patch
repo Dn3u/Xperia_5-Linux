@@ -1,0 +1,226 @@
+--- a/q6voiced.c
++++ b/q6voiced.c
+@@ -6,9 +6,19 @@
+ #include <string.h>
+ #include <alsa/asoundlib.h>
+ 
++enum call_route {
++	CALL_BUILTIN,
++	CALL_HEADPHONES,
++	CALL_HEADSET,
++};
++
+ struct q6voiced {
+ 	char card[64];
+ 	snd_pcm_t *tx, *rx;
++	snd_ctl_t *routing;
++	enum call_route route;
++	enum call_route requested_route;
++	bool call_active;
+ };
+ 
+ static int start_hostless_pcm(snd_pcm_t *pcm)
+@@ -100,6 +110,142 @@
+ 	printf("PCM devices were closed.\n");
+ }
+ 
++/*
++ * Xperia 5 exposes the codec jack detection and both sides of each modem
++ * audio route as ALSA controls. Select the new pair with both PCMs closed.
++ */
++static int alsa_control(snd_ctl_t *ctl, snd_ctl_elem_iface_t iface,
++			const char *name, bool write, int value)
++{
++	snd_ctl_elem_value_t *elem;
++	int result;
++
++	snd_ctl_elem_value_alloca(&elem);
++	snd_ctl_elem_value_set_interface(elem, iface);
++	snd_ctl_elem_value_set_name(elem, name);
++	if (write) {
++		snd_ctl_elem_value_set_boolean(elem, 0, value);
++		return snd_ctl_elem_write(ctl, elem);
++	}
++
++	result = snd_ctl_elem_read(ctl, elem);
++	if (result < 0)
++		return result;
++	if (!strcmp(name, "Voice Call Output"))
++		return snd_ctl_elem_value_get_enumerated(elem, 0);
++	return snd_ctl_elem_value_get_boolean(elem, 0);
++}
++
++static int select_route(struct q6voiced *v, enum call_route route)
++{
++	static const char *const controls[] = {
++		"SLIMBUS_0_RX Voice Mixer VoiceMMode1",
++		"SLIMBUS_1_RX Voice Mixer VoiceMMode1",
++		"VoiceMMode1 Capture Mixer SLIMBUS_0_TX",
++		"VoiceMMode1 Capture Mixer SLIMBUS_1_TX",
++	};
++	const bool headset = route == CALL_HEADSET;
++	const bool external = route != CALL_BUILTIN;
++	const int choices[] = {!external, external, !headset, headset};
++	int result;
++
++	/* Clear the outgoing DAPM connection before enabling its replacement. */
++	for (int setting = 0; setting <= 1; setting++) {
++		for (size_t i = 0; i < sizeof(controls) / sizeof(*controls); i++) {
++			if (choices[i] != setting)
++				continue;
++			result = alsa_control(v->routing, SND_CTL_ELEM_IFACE_MIXER,
++					      controls[i], true, setting);
++			if (result < 0)
++				return result;
++		}
++	}
++
++	v->route = route;
++	return 0;
++}
++
++static int desired_route(struct q6voiced *v)
++{
++	int speaker, headphones, mic;
++
++	speaker = alsa_control(v->routing, SND_CTL_ELEM_IFACE_MIXER,
++			       "Voice Call Output", false, 0);
++	if (speaker < 0)
++		return speaker;
++	if (speaker)
++		return CALL_BUILTIN;
++
++	headphones = alsa_control(v->routing, SND_CTL_ELEM_IFACE_CARD,
++				  "USB-C Headphones Jack", false, 0);
++	if (headphones <= 0)
++		return headphones < 0 ? headphones : CALL_BUILTIN;
++	mic = alsa_control(v->routing, SND_CTL_ELEM_IFACE_CARD,
++			   "Headset Mic Jack", false, 0);
++	if (mic < 0)
++		return mic;
++	return mic ? CALL_HEADSET : CALL_HEADPHONES;
++}
++
++static void update_route(struct q6voiced *v)
++{
++	int wanted;
++	enum call_route previous;
++	bool opened;
++
++	if (!v->routing || !v->call_active)
++		return;
++
++	wanted = desired_route(v);
++	if (wanted < 0 || wanted == (int)v->requested_route)
++		return;
++	v->requested_route = wanted;
++	if (wanted == (int)v->route)
++		return;
++
++	previous = v->route;
++	opened = v->tx != NULL;
++	q6voiced_close(v);
++	if (select_route(v, wanted) >= 0) {
++		printf("Voice route selected: %s.\n",
++		       wanted == CALL_HEADSET ? "analogue headset" :
++		       wanted == CALL_HEADPHONES ? "analogue headphones" : "built-in");
++		if (!opened)
++			return;
++		q6voiced_open(v);
++		if (v->tx)
++			return;
++	}
++
++	fprintf(stderr, "Could not switch voice route; restoring previous route.\n");
++	if (select_route(v, previous) < 0)
++		fprintf(stderr, "Could not restore previous voice route.\n");
++	if (opened)
++		q6voiced_open(v);
++}
++
++static void call_open(struct q6voiced *v)
++{
++	v->call_active = true;
++	update_route(v);
++	if (!v->tx) {
++		q6voiced_open(v);
++		if (!v->tx && v->routing && v->route != CALL_BUILTIN &&
++		    select_route(v, CALL_BUILTIN) >= 0)
++			q6voiced_open(v);
++	}
++}
++
++static void call_close(struct q6voiced *v)
++{
++	v->call_active = false;
++	q6voiced_close(v);
++	if (v->routing && v->route != CALL_BUILTIN &&
++	    select_route(v, CALL_BUILTIN) < 0)
++		fprintf(stderr, "Could not reset built-in voice route.\n");
++	v->requested_route = CALL_BUILTIN;
++}
++
+ /* See ModemManager-enums.h */
+ enum MMCallState {
+ 	MM_CALL_STATE_DIALING		= 1,
+@@ -128,9 +274,9 @@
+ 	// Check if the message is a signal from the correct interface and with the correct name
+ 	// TODO: Should we also check the call state for oFono?
+ 	if (dbus_message_is_signal(msg, "org.ofono.VoiceCallManager", "CallAdded")) {
+-		q6voiced_open(v);
++		call_open(v);
+ 	} else if (dbus_message_is_signal(msg, "org.ofono.VoiceCallManager", "CallRemoved")) {
+-		q6voiced_close(v);
++		call_close(v);
+ 	} else if (dbus_message_is_signal(msg, "org.freedesktop.ModemManager1.Call", "StateChanged")) {
+ 		/*
+ 		 * For ModemManager call objects are created in advance
+@@ -149,9 +295,9 @@
+ 			return; /* No change */
+ 
+ 		if (mm_state_is_active(new_state))
+-			q6voiced_open(v);
++			call_open(v);
+ 		else if (mm_state_is_active(old_state) && !mm_state_is_active(new_state))
+-			q6voiced_close(v);
++			call_close(v);
+ 	}
+ }
+ 
+@@ -162,6 +308,7 @@
+ 	DBusMessage *msg;
+ 	DBusConnection *conn;
+ 	DBusError err;
++	const char *route_card;
+ 
+ 	if (argc != 2) {
+ 		fprintf(stderr, "Usage: q6voiced hw:<card>,<device>\n");
+@@ -193,10 +340,14 @@
+ 		return 1;
+ 	}
+ 
++	route_card = getenv("Q6VOICED_ANALOG_HEADSET_CARD");
++	if (route_card && snd_ctl_open(&v.routing, route_card, 0) < 0)
++		fprintf(stderr, "Cannot open ALSA voice routing controls.\n");
++
+ 	// Loop listening for signals being emmitted
+-	while (dbus_connection_read_write(conn, -1)) {
++	while (dbus_connection_read_write(conn, v.routing && v.call_active ? 200 : -1)) {
+ 		// We need to process all received messages
+-		while (msg = dbus_connection_pop_message(conn)) {
++		while ((msg = dbus_connection_pop_message(conn))) {
+ 			handle_signal(&v, msg, &err);
+ 			if (dbus_error_is_set(&err)) {
+ 				fprintf(stderr, "Failed to handle signal: %s\n", err.message);
+@@ -205,7 +356,11 @@
+ 
+ 			dbus_message_unref(msg);
+ 		}
++		update_route(&v);
+ 	}
+ 
++	call_close(&v);
++	if (v.routing)
++		snd_ctl_close(v.routing);
+ 	return 0;
+ }

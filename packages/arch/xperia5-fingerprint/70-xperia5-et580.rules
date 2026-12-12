@@ -1,0 +1,1 @@
+SUBSYSTEM=="tee", KERNEL=="tee[0-9]*", KERNELS=="qcom_qseecom_tee", SYMLINK+="xperia5-et580-tee"

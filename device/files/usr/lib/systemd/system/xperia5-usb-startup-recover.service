@@ -1,0 +1,9 @@
+[Unit]
+Description=Recover an unresponsive Xperia 5 USB gadget after boot
+After=sys-kernel-config.mount
+ConditionPathExists=/sys/kernel/config/usb_gadget/x5/UDC
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/xperia5-usb-startup-recover
+TimeoutStartSec=12s

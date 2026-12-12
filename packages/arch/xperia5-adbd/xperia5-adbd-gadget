@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+gadget=/sys/kernel/config/usb_gadget/x5
+mountpoint=/dev/usb-ffs/adb
+udc=a600000.usb
+link=$gadget/configs/c.1/ffs.adb
+function=$gadget/functions/ffs.adb
+
+case "${1:-}" in
+    prepare)
+        [[ -d $gadget/configs/c.1 && ! -e $link ]]
+        [[ $(cat "$gadget/UDC") == "$udc" ]]
+        install -d -m 0755 "$mountpoint"
+        mkdir -p "$function"
+        mount -t functionfs -o "uid=$(id -u xperia),gid=$(id -g xperia),fmode=0600,rmode=0750" adb "$mountpoint"
+        ;;
+    attach)
+        for ((attempt = 0; attempt < 50; attempt++)); do
+            [[ -e $mountpoint/ep1 && -e $mountpoint/ep2 ]] && break
+            sleep 0.1
+        done
+        [[ -e $mountpoint/ep1 && -e $mountpoint/ep2 ]]
+        [[ $(cat "$gadget/UDC") == "$udc" ]]
+        printf '\n' > "$gadget/UDC"
+        if ln -s "$function" "$link" && printf '%s\n' "$udc" > "$gadget/UDC"; then
+            exit 0
+        fi
+        [[ ! -L $link ]] || unlink "$link"
+        printf '%s\n' "$udc" > "$gadget/UDC"
+        exit 1
+        ;;
+    detach)
+        if [[ -L $link ]]; then
+            if [[ -n $(cat "$gadget/UDC") ]]; then
+                printf '\n' > "$gadget/UDC"
+            fi
+            unlink "$link"
+            printf '%s\n' "$udc" > "$gadget/UDC"
+        fi
+        if mountpoint -q "$mountpoint"; then
+            umount "$mountpoint"
+        fi
+        [[ ! -d $function ]] || rmdir "$function"
+        if [[ -L $gadget/configs/c.1/ecm.usb0 && -z $(cat "$gadget/UDC") ]]; then
+            printf '%s\n' "$udc" > "$gadget/UDC"
+        fi
+        ;;
+    *) exit 2 ;;
+esac

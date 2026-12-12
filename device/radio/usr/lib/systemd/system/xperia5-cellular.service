@@ -1,0 +1,15 @@
+[Unit]
+Description=Bring the Xperia 5 cellular modem online
+After=xperia5-radio.service
+Before=ModemManager.service
+PartOf=xperia5-radio.service
+ConditionPathExists=/run/xperia5-radio/sony-ready
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=150s
+TimeoutStopSec=50s
+ExecStart=/usr/lib/xperia5-radio/sony-online.sh
+ExecStartPost=/usr/bin/systemctl start --no-block ModemManager.service
+ExecStop=/usr/lib/xperia5-radio/sony-online.sh offline

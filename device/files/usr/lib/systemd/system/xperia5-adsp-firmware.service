@@ -1,0 +1,13 @@
+[Unit]
+Description=Start Xperia 5 audio DSP from the UFS firmware mount
+ConditionPathExists=/run/xperia5-firmware/linux/sony/sov41/adsp.mdt
+After=run-xperia5\x2dfirmware-modem.mount
+Before=display-manager.service sound.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/xperia5-start-adsp
+TimeoutStartSec=15s
+
+[Install]
+WantedBy=multi-user.target

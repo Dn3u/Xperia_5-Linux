@@ -1,0 +1,793 @@
+diff --git a/src/libcamera/pipeline/simple/meson.build b/src/libcamera/pipeline/simple/meson.build
+index be8fe2d..6e14dd0 100644
+--- a/src/libcamera/pipeline/simple/meson.build
++++ b/src/libcamera/pipeline/simple/meson.build
+@@ -3,4 +3,5 @@
+ libcamera_internal_sources += files([
+     'imx563_pdaf.cpp',
+     'simple.cpp',
++    'tele_pdaf.cpp',
+ ])
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index b23f870..b4075f5 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -27,6 +27,7 @@
+ #include <linux/media-bus-format.h>
+ #include <linux/videodev2.h>
+ 
++#include <libcamera/base/file.h>
+ #include <libcamera/base/log.h>
+ #include <libcamera/base/utils.h>
+ 
+@@ -57,6 +58,7 @@
+ #include "libcamera/internal/v4l2_videodevice.h"
+ 
+ #include "imx563_pdaf.h"
++#include "tele_pdaf.h"
+ 
+ namespace libcamera {
+ 
+@@ -305,6 +307,7 @@ public:
+ 	int preparePhaseCapture();
+ 	void stopPhaseCapture();
+ 	void releasePhaseCapture();
++	void configurePhaseInput(const V4L2DeviceFormat &format);
+ 
+ 	unsigned int streamIndex(const Stream *stream) const
+ 	{
+@@ -385,15 +388,36 @@ private:
+ 	void ispStatsReady(uint32_t frame, uint32_t bufferId);
+ 	void metadataReady(uint32_t frame, const ControlList &metadata);
+ 	void setSensorControls(const ControlList &sensorControls);
+-	void startPhaseCapture(uint64_t timestamp);
++	void startPhaseCapture(FrameBuffer *buffer);
+ 	void phaseBufferReady(FrameBuffer *buffer);
+ 	void matchPhaseFrames();
+ 	void processFocusControls(Request *request, uint64_t timestamp);
+ 	void processPhaseObservation(double phase);
++	void processTeleFocus(const TelePdaf::Result &observation);
++	bool moveTeleFocus(int position);
+ 
+ 	struct PhaseFrame {
+ 		uint64_t timestamp;
+ 		std::optional<double> displacement;
++		std::vector<uint8_t> tele;
++	};
++
++	struct ImageFrame {
++		uint64_t timestamp;
++		std::optional<TelePdaf::Image> tele;
++	};
++
++	struct TeleFocusSearch {
++		enum class Step { Inspect, Coarse, Fine, Reference, Phase };
++		Step step = Step::Inspect;
++		unsigned int index = 0;
++		int initial = 0;
++		int center = 0;
++		int best = 0;
++		double bestDetail = 0;
++		double minDetail = 0;
++		std::array<std::optional<double>, 2> bias;
++		std::vector<std::pair<int, double>> measurements;
+ 	};
+ 
+ 	static constexpr unsigned int kPhaseBufferCount = 4;
+@@ -401,12 +425,17 @@ private:
+ 	std::unique_ptr<V4L2VideoDevice> phaseVideo_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> phaseBuffers_;
+ 	std::deque<PhaseFrame> phaseFrames_;
+-	std::deque<uint64_t> imageTimestamps_;
++	std::deque<ImageFrame> imageFrames_;
+ 	bool phaseStarted_ = false;
+ 	unsigned int phaseSize_ = 0;
+ 	unsigned int phasePairs_ = 0;
+ 	uint64_t phaseMaxSkew_ = 0;
+ 	bool phaseAf_ = false;
++	std::unique_ptr<TelePdaf> telePdaf_;
++	unsigned int teleStride_ = 0;
++	double teleBrightness_ = 0;
++	double teleTexture_ = 0;
++	TeleFocusSearch teleFocus_;
+ 	int32_t afState_ = controls::AfStateIdle;
+ 	uint64_t afStartedAt_ = 0;
+ 	unsigned int afSettlingFrames_ = 0;
+@@ -674,9 +703,21 @@ int SimpleCameraData::init()
+ 	video_ = pipe->video(entities_.back().entity);
+ 	ASSERT(video_);
+ 
+-	phaseAf_ = utils::secure_getenv("LIBCAMERA_SIMPLE_XPERIA5_PHASE") &&
+-		   sensor_->model() == "imx563" && sensor_->focusLens() &&
+-		   entities_.back().entity->name() == "msm_vfe0_video0";
++	const bool experimentalPhase = utils::secure_getenv("LIBCAMERA_SIMPLE_XPERIA5_PHASE") &&
++				       sensor_->focusLens() &&
++				       entities_.back().entity->name() == "msm_vfe0_video0";
++	if (experimentalPhase && sensor_->model() == "s5k3m3") {
++		File factory("/sys/bus/nvmem/devices/xperia5-tele-calibration/nvmem");
++		std::array<uint8_t, 0x1000> contents;
++		auto tele = std::make_unique<TelePdaf>();
++		if (factory.open(File::OpenModeFlag::ReadOnly) &&
++		    factory.read(contents) == static_cast<ssize_t>(contents.size()) &&
++		    tele->loadCalibration(contents))
++			telePdaf_ = std::move(tele);
++		else
++			LOG(SimplePipeline, Warning) << "Telephoto PDAF calibration unavailable";
++	}
++	phaseAf_ = experimentalPhase && (sensor_->model() == "imx563" || telePdaf_);
+ 	if (phaseAf_) {
+ 		ControlInfoMap::Map controlsMap(controlInfo_.begin(), controlInfo_.end());
+ 		const ControlValue autoMode[] = { int32_t{ controls::AfModeAuto } };
+@@ -1038,10 +1079,20 @@ void SimpleCameraData::releasePhaseCapture()
+ 	phasePairs_ = 0;
+ 	phaseMaxSkew_ = 0;
+ 	phaseFrames_.clear();
+-	imageTimestamps_.clear();
++	imageFrames_.clear();
++	if (telePdaf_)
++		telePdaf_->reset();
+ }
+ 
+-void SimpleCameraData::startPhaseCapture(uint64_t timestamp)
++void SimpleCameraData::configurePhaseInput(const V4L2DeviceFormat &format)
++{
++	const BayerFormat bayer = BayerFormat::fromV4L2PixelFormat(format.fourcc);
++	teleStride_ = telePdaf_ && bayer.bitDepth == 10 &&
++		      bayer.packing == BayerFormat::Packing::CSI2 &&
++		      format.size == Size(4032, 3024) ? format.planes[0].bpl : 0;
++}
++
++void SimpleCameraData::startPhaseCapture(FrameBuffer *image)
+ {
+ 	if (!phaseStarted_) {
+ 		phaseStarted_ = true;
+@@ -1059,7 +1110,18 @@ void SimpleCameraData::startPhaseCapture(uint64_t timestamp)
+ 		}
+ 	}
+ 
+-	imageTimestamps_.push_back(timestamp);
++	ImageFrame frame{ image->metadata().timestamp, {} };
++	if (teleStride_ && afState_ == controls::AfStateScanning && !afSettlingFrames_) {
++		MappedFrameBuffer mapping(image, MappedFrameBuffer::MapFlag::Read);
++		if (mapping.isValid() && image->metadata().planes().size() == 1 &&
++		    image->metadata().planes()[0].bytesused <= mapping.planes()[0].size()) {
++			DmaSyncer sync(image->planes()[0].fd, DmaSyncer::SyncType::Read);
++			frame.tele = TelePdaf::sampleImage(
++				mapping.planes()[0].first(image->metadata().planes()[0].bytesused),
++				teleStride_);
++		}
++	}
++	imageFrames_.push_back(std::move(frame));
+ 	matchPhaseFrames();
+ }
+ 
+@@ -1070,16 +1132,19 @@ void SimpleCameraData::phaseBufferReady(FrameBuffer *buffer)
+ 		return;
+ 	if (meta.status == FrameMetadata::FrameSuccess &&
+ 	    meta.planes().size() == 1 && meta.planes()[0].bytesused == phaseSize_) {
+-		std::optional<double> displacement;
+-		if (phaseAf_ && afState_ == controls::AfStateScanning) {
++		PhaseFrame frame{ meta.timestamp, {}, {} };
++		if (phaseAf_ && afState_ == controls::AfStateScanning && !afSettlingFrames_) {
+ 			MappedFrameBuffer mapping(buffer, MappedFrameBuffer::MapFlag::Read);
+ 			if (mapping.isValid()) {
+ 				DmaSyncer sync(buffer->planes()[0].fd, DmaSyncer::SyncType::Read);
+-				displacement = imx563PhaseDisplacement(
+-					mapping.planes()[0].first(phaseSize_));
++				const auto data = mapping.planes()[0].first(phaseSize_);
++				if (telePdaf_)
++					frame.tele.assign(data.begin(), data.end());
++				else
++					frame.displacement = imx563PhaseDisplacement(data);
+ 			}
+ 		}
+-		phaseFrames_.push_back({ meta.timestamp, displacement });
++		phaseFrames_.push_back(std::move(frame));
+ 		matchPhaseFrames();
+ 	}
+ 	phaseVideo_->queueBuffer(buffer);
+@@ -1090,31 +1155,39 @@ void SimpleCameraData::matchPhaseFrames()
+ 	constexpr uint64_t maxSkew = 8'000'000;
+ 	constexpr size_t maxPending = 8;
+ 
+-	while (!imageTimestamps_.empty() && !phaseFrames_.empty()) {
+-		const uint64_t image = imageTimestamps_.front();
+-		const PhaseFrame phaseFrame = phaseFrames_.front();
+-		const uint64_t phase = phaseFrame.timestamp;
++	while (!imageFrames_.empty() && !phaseFrames_.empty()) {
++		const uint64_t image = imageFrames_.front().timestamp;
++		const uint64_t phase = phaseFrames_.front().timestamp;
+ 		const uint64_t skew = std::max(image, phase) - std::min(image, phase);
+ 		if (skew <= maxSkew) {
+ 			++phasePairs_;
+ 			phaseMaxSkew_ = std::max(phaseMaxSkew_, skew);
+-			imageTimestamps_.pop_front();
+-			phaseFrames_.pop_front();
++			ImageFrame &imageFrame = imageFrames_.front();
++			PhaseFrame &phaseFrame = phaseFrames_.front();
+ 			if (phaseAf_ && afState_ == controls::AfStateScanning &&
+ 			    image >= afStartedAt_) {
+ 				if (afSettlingFrames_)
+ 					--afSettlingFrames_;
+-				else if (phaseFrame.displacement)
++				else if (telePdaf_ && imageFrame.tele && !phaseFrame.tele.empty()) {
++					teleBrightness_ = imageFrame.tele->brightness;
++					teleTexture_ = imageFrame.tele->texture;
++					const auto sample = telePdaf_->addPair(std::move(*imageFrame.tele),
++									      std::move(phaseFrame.tele));
++					if (sample)
++						processTeleFocus(*sample);
++				} else if (phaseFrame.displacement)
+ 					processPhaseObservation(*phaseFrame.displacement);
+ 			}
++			imageFrames_.pop_front();
++			phaseFrames_.pop_front();
+ 		} else if (image < phase) {
+-			imageTimestamps_.pop_front();
++			imageFrames_.pop_front();
+ 		} else {
+ 			phaseFrames_.pop_front();
+ 		}
+ 	}
+-	if (imageTimestamps_.size() > maxPending)
+-		imageTimestamps_.pop_front();
++	if (imageFrames_.size() > maxPending)
++		imageFrames_.pop_front();
+ 	if (phaseFrames_.size() > maxPending)
+ 		phaseFrames_.pop_front();
+ }
+@@ -1122,9 +1195,12 @@ void SimpleCameraData::matchPhaseFrames()
+ void SimpleCameraData::processFocusControls(Request *request, uint64_t timestamp)
+ {
+ 	const auto trigger = request->controls().get(controls::AfTrigger);
++	const uint64_t deadline = telePdaf_ ? 12'000'000'000ULL : 3'000'000'000ULL;
+ 	if (trigger == controls::AfTriggerCancel &&
+ 	    afState_ == controls::AfStateScanning) {
+ 		afState_ = controls::AfStateIdle;
++		if (telePdaf_)
++			telePdaf_->reset();
+ 	} else if (trigger == controls::AfTriggerStart &&
+ 		   afState_ != controls::AfStateScanning) {
+ 		afState_ = controls::AfStateScanning;
+@@ -1133,12 +1209,26 @@ void SimpleCameraData::processFocusControls(Request *request, uint64_t timestamp
+ 		afMoves_ = 0;
+ 		afObservations_ = 0;
+ 		afSampleCount_ = 0;
++		if (telePdaf_) {
++			telePdaf_->reset();
++			teleFocus_ = {};
++			teleBrightness_ = teleTexture_ = 0;
++			if (!teleStride_)
++				afState_ = controls::AfStateFailed;
++		}
+ 	} else if (afState_ == controls::AfStateScanning &&
+-		   timestamp > afStartedAt_ + 3'000'000'000ULL) {
++		   timestamp > afStartedAt_ + deadline) {
+ 		afState_ = controls::AfStateFailed;
+-		LOG(SimplePipeline, Info)
+-			<< "IMX563 phase autofocus timed out after " << afObservations_
+-			<< " accepted observations and " << afMoves_ << " lens moves";
++		if (telePdaf_) {
++			LOG(SimplePipeline, Info)
++				<< "Telephoto autofocus timed out with brightness " << teleBrightness_
++				<< ", texture " << teleTexture_ << ", " << afMoves_ << " lens moves";
++			telePdaf_->reset();
++		} else {
++			LOG(SimplePipeline, Info)
++				<< "IMX563 phase autofocus timed out after " << afObservations_
++				<< " accepted observations and " << afMoves_ << " lens moves";
++		}
+ 	}
+ 
+ 	request->_d()->metadata().set(controls::AfState, afState_);
+@@ -1187,6 +1277,125 @@ void SimpleCameraData::processPhaseObservation(double phase)
+ 	afSettlingFrames_ = 5;
+ }
+ 
++bool SimpleCameraData::moveTeleFocus(int target)
++{
++	CameraLens *lens = sensor_->focusLens();
++	const ControlInfo &travel = lens->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
++	const int position = std::clamp(target, travel.min().get<int32_t>(),
++					travel.max().get<int32_t>());
++	if (lens->setFocusPosition(position) < 0) {
++		afState_ = controls::AfStateFailed;
++		return false;
++	}
++
++	++afMoves_;
++	afSettlingFrames_ = 10;
++	telePdaf_->reset();
++	return true;
++}
++
++void SimpleCameraData::processTeleFocus(const TelePdaf::Result &observation)
++{
++	using Step = TeleFocusSearch::Step;
++	constexpr std::array<int, 6> coarse{ 0, 192, 384, 576, 768, 1000 };
++	const auto actual = sensor_->focusLens()->focusPosition();
++	auto &search = teleFocus_;
++	if (!actual) {
++		afState_ = controls::AfStateFailed;
++		return;
++	}
++
++	/* Establish a contrast reference for the current scene and lens. */
++	switch (search.step) {
++	case Step::Inspect:
++		search.initial = *actual;
++		search.minDetail = 1e9;
++		search.step = Step::Coarse;
++		moveTeleFocus(coarse.front());
++		return;
++	case Step::Coarse:
++	case Step::Fine:
++		search.minDetail = std::min(search.minDetail, observation.detail);
++		if (observation.detail > search.bestDetail) {
++			search.bestDetail = observation.detail;
++			search.best = *actual;
++		}
++		if (search.step == Step::Coarse) {
++			if (++search.index < coarse.size()) {
++				moveTeleFocus(coarse[search.index]);
++				return;
++			}
++			if (search.bestDetail - search.minDetail < 0.025) {
++				afState_ = controls::AfStateFailed;
++				moveTeleFocus(search.initial);
++				return;
++			}
++			search.center = search.best;
++			search.index = 0;
++			search.step = Step::Fine;
++			moveTeleFocus(search.center - 96);
++			return;
++		}
++		if (search.index++ == 0) {
++			moveTeleFocus(search.center + 96);
++			return;
++		}
++		search.step = Step::Reference;
++		moveTeleFocus(search.best);
++		return;
++	case Step::Reference:
++		if (!observation.phase[0] && !observation.phase[1])
++			return;
++		search.bias = observation.phase;
++		search.bestDetail = observation.detail;
++		search.step = Step::Phase;
++		LOG(SimplePipeline, Info) << "Telephoto phase reference established at " << *actual;
++		moveTeleFocus(search.initial);
++		return;
++	case Step::Phase:
++		break;
++	}
++
++	std::vector<double> errors;
++	for (unsigned int i = 0; i < search.bias.size(); ++i) {
++		if (search.bias[i] && observation.phase[i])
++			errors.push_back(*observation.phase[i] - *search.bias[i]);
++	}
++	if (errors.empty() || std::abs(errors.front() - errors.back()) > 3.0)
++		return;
++
++	const double error = (errors.front() + errors.back()) / 2;
++	++afObservations_;
++	if (std::abs(error) <= 1.35) {
++		afState_ = observation.detail >= 0.97 * search.bestDetail
++				   ? controls::AfStateFocused : controls::AfStateFailed;
++		LOG(SimplePipeline, Info)
++			<< "Telephoto phase result position " << *actual
++			<< ", residual " << error << ", detail " << observation.detail
++			<< ", reference " << search.bestDetail;
++		return;
++	}
++
++	double correction = -error * 93;
++	const auto opposite = std::find_if(search.measurements.rbegin(), search.measurements.rend(),
++					   [error](const auto &sample) {
++						   return sample.second * error < 0;
++					   });
++	if (opposite != search.measurements.rend())
++		correction = (opposite->first - *actual) * error / (error - opposite->second);
++	const int target = std::clamp(static_cast<int>(std::lround(
++					      *actual + std::clamp(correction, -500.0, 500.0))),
++				      0, 1023);
++	if (search.measurements.size() >= 5 || std::abs(target - *actual) < 15) {
++		afState_ = controls::AfStateFailed;
++		return;
++	}
++	search.measurements.emplace_back(*actual, error);
++	LOG(SimplePipeline, Info)
++		<< "Telephoto phase " << error << " moves lens from " << *actual << " to " << target;
++	moveTeleFocus(target);
++}
++
+ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ {
+ 	SimplePipelineHandler *pipe = SimpleCameraData::pipe();
+@@ -1240,7 +1449,7 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 	 * to the V4L2Device::frameStart signal if the platform provides it.
+ 	 */
+ 	if (phaseVideo_)
+-		startPhaseCapture(buffer->metadata().timestamp);
++		startPhaseCapture(buffer);
+ 
+ 	Request *request = buffer->request();
+ 
+@@ -1891,6 +2100,8 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 			<< ", got " << captureFormat.planes[0].bpl;
+ 	}
+ 
++	data->configurePhaseInput(captureFormat);
++
+ 	/* Configure the converter if needed. */
+ 	std::vector<std::reference_wrapper<const StreamConfiguration>> outputCfgs;
+ 	data->useConversion_ = config->needConversion();
+diff --git a/src/libcamera/pipeline/simple/tele_pdaf.cpp b/src/libcamera/pipeline/simple/tele_pdaf.cpp
+new file mode 100644
+index 0000000..35a7c02
+--- /dev/null
++++ b/src/libcamera/pipeline/simple/tele_pdaf.cpp
+@@ -0,0 +1,312 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++
++#include "tele_pdaf.h"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <utility>
++
++namespace libcamera {
++
++namespace {
++
++constexpr int imageWidth = 4032;
++constexpr int imageHeight = 3024;
++constexpr int refWidth = imageWidth / 4;
++constexpr int refHeight = imageHeight / 4;
++constexpr int phaseStride = 160;
++constexpr int phaseRows = 736;
++constexpr int phaseColumns = 128;
++constexpr unsigned int batchSize = 6;
++
++struct Window {
++	int left, top, right, bottom;
++};
++
++constexpr Window anchor{ 30, 35, 228, 150 };
++constexpr std::array<Window, 2> windows{ {
++	{ 93, 56, 165, 118 },
++	{ 92, 103, 164, 163 },
++} };
++
++struct Apertures {
++	int x;
++	std::array<int, 2> y;
++	std::array<int, 2> lane;
++};
++
++/* Native aperture coordinates and lanes within a 2-column transport tile. */
++constexpr std::array<Apertures, 16> geometry{ {
++	{ 4, { 7, 11 }, { 0, 2 } }, { 20, { 11, 15 }, { 4, 6 } },
++	{ 40, { 11, 15 }, { 5, 7 } }, { 56, { 7, 11 }, { 1, 3 } },
++	{ 8, { 27, 23 }, { 10, 8 } }, { 24, { 31, 27 }, { 14, 12 } },
++	{ 36, { 31, 27 }, { 15, 13 } }, { 52, { 27, 23 }, { 11, 9 } },
++	{ 8, { 43, 47 }, { 18, 22 } }, { 24, { 39, 43 }, { 16, 20 } },
++	{ 36, { 39, 43 }, { 17, 21 } }, { 52, { 43, 47 }, { 19, 23 } },
++	{ 4, { 63, 59 }, { 30, 26 } }, { 20, { 59, 55 }, { 28, 24 } },
++	{ 40, { 59, 55 }, { 29, 25 } }, { 56, { 63, 59 }, { 31, 27 } },
++} };
++
++using GainTables = std::array<std::array<uint16_t, 17 * 13>, 2>;
++
++uint16_t readBE16(Span<const uint8_t> bytes, unsigned int offset)
++{
++	return (bytes[offset] << 8) | bytes[offset + 1];
++}
++
++double gain(const std::array<uint16_t, 17 * 13> &table, int x, int y)
++{
++	const double fx = std::clamp(x * 16.0 / (imageWidth - 1), 0.0, 16.0);
++	const double fy = std::clamp(y * 12.0 / (imageHeight - 1), 0.0, 12.0);
++	const int ix = std::min(static_cast<int>(fx), 15);
++	const int iy = std::min(static_cast<int>(fy), 11);
++	const int i = iy * 17 + ix;
++	return std::lerp(std::lerp<double>(table[i], table[i + 1], fx - ix),
++			 std::lerp<double>(table[i + 17], table[i + 18], fx - ix),
++			 fy - iy) / 256;
++}
++
++double sampleReference(Span<const uint8_t> reference, int x, int y)
++{
++	const double fx = (x - 1.5) / 4;
++	const double fy = (y - 1.5) / 4;
++	const int ix = fx;
++	const int iy = fy;
++	const int i = iy * refWidth + ix;
++	return std::lerp(std::lerp<double>(reference[i], reference[i + 1], fx - ix),
++			 std::lerp<double>(reference[i + refWidth], reference[i + refWidth + 1], fx - ix),
++			 fy - iy);
++}
++
++double referenceEdge(Span<const uint8_t> image, int x, int y)
++{
++	double edge = 0;
++	for (int offset : { -8, 0, 8 })
++		edge += sampleReference(image, x + 64 + offset, y) -
++			sampleReference(image, x - 64 + offset, y);
++	return edge;
++}
++
++struct Point {
++	int x, y;
++	double edge;
++};
++
++using Points = std::array<std::vector<Point>, 2>;
++
++Points unpackPoints(Span<const double> raw, const GainTables &gains,
++		    const Window &window, int step)
++{
++	Points points;
++	for (int sy = window.top; sy < window.bottom; sy += step) {
++		for (int sx = window.left; sx < window.right; sx += step) {
++			const Apertures &tile = geometry[sy % 4 * 4 + sx % 4];
++			const int x = sx / 4 * 64 + tile.x;
++			for (unsigned int side = 0; side < points.size(); ++side) {
++				const int y = sy / 4 * 64 + tile.y[side];
++				const int lane = tile.lane[side];
++				const int i = (sy / 4 * 16 + lane / 2) * phaseColumns +
++					      sx / 4 * 2 + lane % 2;
++				const double first = (raw[i - 2] - 64) * gain(gains[side], x - 64, y);
++				const double second = (raw[i + 2] - 64) * gain(gains[side], x + 64, y);
++				points[side].push_back({ x, y, second - first });
++			}
++		}
++	}
++	return points;
++}
++
++double correlation(Span<const uint8_t> image, const std::vector<Point> &points,
++		   int dx, int dy)
++{
++	double a = 0, b = 0, aa = 0, bb = 0, ab = 0;
++	for (const Point &point : points) {
++		const double edge = referenceEdge(image, point.x + dx, point.y + dy);
++		a += point.edge;
++		b += edge;
++		aa += point.edge * point.edge;
++		bb += edge * edge;
++		ab += point.edge * edge;
++	}
++	const double size = points.size();
++	const double varA = aa - a * a / size;
++	const double varB = bb - b * b / size;
++	if (varA < 100 * size || varB < 25 * size)
++		return 0;
++	return (ab - a * b / size) / std::sqrt(varA * varB);
++}
++
++std::optional<double> fitAperture(Span<const uint8_t> image, const std::vector<Point> &points,
++				  int x, int y)
++{
++	std::array<double, 13> scores;
++	for (unsigned int i = 0; i < scores.size(); ++i)
++		scores[i] = correlation(image, points, x + static_cast<int>(i) * 4 - 24, y);
++	auto peak = std::max_element(scores.begin(), scores.end());
++	if (peak == scores.begin() || peak == scores.end() - 1 || *peak < 0.55)
++		return {};
++	const double bend = peak[-1] + peak[1] - 2 * *peak;
++	if (bend >= -0.0001)
++		return {};
++	return (peak - scores.begin()) * 4 - 24 + 2 * (peak[-1] - peak[1]) / bend;
++}
++
++} /* namespace */
++
++bool TelePdaf::loadCalibration(Span<const uint8_t> bytes)
++{
++	if (bytes.size() != 0x1000 || readBE16(bytes, 0x79c) != 4 ||
++	    readBE16(bytes, 0x79e) != 17 || readBE16(bytes, 0x7a0) != 13)
++		return false;
++
++	const std::array<unsigned int, 2> offsets{ 0x7a2, 0x95c };
++	for (unsigned int side = 0; side < gains_.size(); ++side) {
++		for (unsigned int i = 0; i < gains_[side].size(); ++i) {
++			const uint16_t value = readBE16(bytes, offsets[side] + 2 * i);
++			if (!value || value == std::numeric_limits<uint16_t>::max())
++				return false;
++			gains_[side][i] = value;
++		}
++	}
++	return true;
++}
++
++std::optional<TelePdaf::Image> TelePdaf::sampleImage(Span<const uint8_t> raw,
++						    unsigned int stride)
++{
++	if (stride < imageWidth * 5 / 4 || raw.size() < size_t{ stride } * imageHeight)
++		return {};
++
++	double brightness = 0, detail = 0, coarse = 0;
++	unsigned int count = 0;
++	const Window &window = windows[0];
++	for (int y = window.top * 16; y < window.bottom * 16; y += 12) {
++		for (int x = window.left * 16; x < window.right * 16; x += 14) {
++			const uint8_t *p = raw.data() + size_t{ stride } * y + x / 4 * 5 + x % 4;
++			brightness += *p;
++			detail += std::abs(2 * *p - p[-5] - p[5]);
++			coarse += std::abs(2 * *p - p[-25] - p[25]);
++			++count;
++		}
++	}
++
++	Image image{ {}, brightness / count, detail / count, coarse ? detail / coarse : 0 };
++	if (image.brightness < 22 || image.texture < 1.5)
++		return image;
++
++	image.reference.resize(refWidth * refHeight);
++	for (int y = 0; y < refHeight; ++y) {
++		const uint8_t *r0 = raw.data() + size_t{ stride } * 4 * y;
++		const uint8_t *r1 = r0 + stride;
++		const uint8_t *r2 = r1 + stride;
++		const uint8_t *r3 = r2 + stride;
++		for (int x = 0; x < refWidth; ++x) {
++			const int i = 5 * x;
++			const unsigned int value = r0[i] + r0[i + 3] + r1[i + 1] + r1[i + 2] +
++						   r2[i + 1] + r2[i + 2] + r3[i] + r3[i + 3];
++			image.reference[y * refWidth + x] = (value + 4) / 8;
++		}
++	}
++	return image;
++}
++
++std::optional<TelePdaf::Result> TelePdaf::addPair(Image image, std::vector<uint8_t> phase)
++{
++	if (image.reference.size() != refWidth * refHeight ||
++	    phase.size() != phaseStride * phaseRows) {
++		reset();
++		return {};
++	}
++	frames_.push_back({ std::move(image), std::move(phase) });
++	if (frames_.size() < batchSize)
++		return {};
++
++	auto combinedPhase = [this](unsigned int first, unsigned int end) {
++		std::vector<double> combined(phaseColumns * phaseRows);
++		for (unsigned int frame = first; frame < end; ++frame) {
++			const auto &data = frames_[frame].phase;
++			for (unsigned int src = 0, dst = 0; src < data.size(); src += 5) {
++				for (unsigned int k = 0; k < 4; ++k)
++					combined[dst++] += (data[src + k] << 2) |
++							   ((data[src + 4] >> (2 * k)) & 3);
++			}
++		}
++		for (double &value : combined)
++			value /= end - first;
++		return combined;
++	};
++
++	const auto average = combinedPhase(0, batchSize);
++	const Points anchorPoints = unpackPoints(average, gains_, anchor, 7);
++	const auto &reference = frames_[2].image.reference;
++	double best = 0;
++	int baseX = 0, baseY = 0;
++	for (int x : { -16, 0, 16 }) {
++		for (int y = 0; y <= 80; y += 16) {
++			const double score = (correlation(reference, anchorPoints[0], x, y) +
++					      correlation(reference, anchorPoints[1], x, y)) / 2;
++			if (score >= best) {
++				best = score;
++				baseX = x;
++				baseY = y;
++			}
++		}
++	}
++
++	Result result{};
++	std::array<double, batchSize> detail;
++	for (unsigned int i = 0; i < detail.size(); ++i)
++		detail[i] = frames_[i].image.detail;
++	std::sort(detail.begin(), detail.end());
++	result.detail = (detail[2] + detail[3]) / 2;
++
++	if (best >= 0.45) {
++		std::array<std::array<std::optional<double>, 3>, windows.size()> votes;
++		const std::array<std::pair<unsigned int, unsigned int>, 3> ranges{ {
++			{ 0, 3 }, { 3, 6 }, { 0, 6 },
++		} };
++		for (unsigned int set = 0; set < ranges.size(); ++set) {
++			const auto [first, end] = ranges[set];
++			std::vector<uint8_t> referenceAverage(refWidth * refHeight);
++			for (unsigned int i = 0; i < referenceAverage.size(); ++i) {
++				unsigned int sum = 0;
++				for (unsigned int frame = first; frame < end; ++frame)
++					sum += frames_[frame].image.reference[i];
++				referenceAverage[i] = (sum + (end - first) / 2) / (end - first);
++			}
++			const auto raw = set == 2 ? average : combinedPhase(first, end);
++			for (unsigned int w = 0; w < windows.size(); ++w) {
++				const Points points = unpackPoints(raw, gains_, windows[w], 3);
++				const auto left = fitAperture(referenceAverage, points[0], baseX, baseY);
++				const auto right = fitAperture(referenceAverage, points[1], baseX, baseY);
++				if (left && right)
++					votes[w][set] = *right - *left;
++			}
++		}
++
++		for (unsigned int w = 0; w < votes.size(); ++w) {
++			if (!votes[w][2])
++				continue;
++			std::vector<double> consistent;
++			for (const auto &vote : votes[w])
++				if (vote && std::abs(*vote - *votes[w][2]) <= 2.4)
++					consistent.push_back(*vote);
++			if (consistent.size() >= 2) {
++				std::sort(consistent.begin(), consistent.end());
++				result.phase[w] = consistent.size() == 2 ?
++					(consistent[0] + consistent[1]) / 2 : consistent[1];
++			}
++		}
++	}
++
++	reset();
++	return result;
++}
++
++void TelePdaf::reset()
++{
++	frames_.clear();
++}
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/simple/tele_pdaf.h b/src/libcamera/pipeline/simple/tele_pdaf.h
+new file mode 100644
+index 0000000..ae71e05
+--- /dev/null
++++ b/src/libcamera/pipeline/simple/tele_pdaf.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#pragma once
++
++#include <array>
++#include <optional>
++#include <stdint.h>
++#include <vector>
++
++#include <libcamera/base/span.h>
++
++namespace libcamera {
++
++class TelePdaf
++{
++public:
++	struct Image {
++		std::vector<uint8_t> reference;
++		double brightness;
++		double texture;
++		double detail;
++	};
++
++	struct Result {
++		std::array<std::optional<double>, 2> phase;
++		double detail;
++	};
++
++	bool loadCalibration(Span<const uint8_t> data);
++	static std::optional<Image> sampleImage(Span<const uint8_t> raw, unsigned int stride);
++	std::optional<Result> addPair(Image image, std::vector<uint8_t> phase);
++	void reset();
++
++private:
++	struct Frame {
++		Image image;
++		std::vector<uint8_t> phase;
++	};
++
++	std::array<std::array<uint16_t, 17 * 13>, 2> gains_{};
++	std::vector<Frame> frames_;
++};
++
++} /* namespace libcamera */

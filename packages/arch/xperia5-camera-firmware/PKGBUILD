@@ -1,0 +1,42 @@
+pkgname=xperia5-camera-firmware
+pkgver=3
+pkgrel=3
+pkgdesc='Sony Xperia 5 rear camera mode tables and local camera access rules'
+arch=(any)
+license=('LicenseRef-Sony-local-firmware')
+makedepends=(binutils python)
+optdepends=('pipewire-libcamera: camera discovery for PipeWire clients')
+source=(extract-imx563-camregs.py 70-xperia5-camera-dma.rules)
+sha256sums=('363b2044ad9ff2b951d0551aa4948ece0fa8c9a5ab6bfccc24b8bf159aa275af'
+            '0b6535a214012bf2d2f4a31442d7b98feaac754006d1c06afb34a28b9f4507fa')
+
+build() {
+    local vendor_library="${XPERIA5_CAMERA_VENDOR_LIBRARY:-/run/xperia5-firmware/vendor-b/lib/libcammw.so}"
+    local output
+    if [[ ! -r "$vendor_library" ]]; then
+        printf 'Cannot read Sony camera library: %s\n' "$vendor_library" >&2
+        return 1
+    fi
+
+    output=$(mktemp -d "$srcdir/camera.XXXXXX")
+    python "$srcdir/extract-imx563-camregs.py" "$vendor_library" "$output/imx563.camregs"
+    python "$srcdir/extract-imx563-camregs.py" --sensor s5k3m3-tele \
+        "$vendor_library" "$output/s5k3m3-tele.camregs"
+    python "$srcdir/extract-imx563-camregs.py" --sensor s5k3m3-ultrawide \
+        "$vendor_library" "$output/s5k3m3-ultrawide.camregs"
+    mv -fT "$output/imx563.camregs" "$srcdir/imx563.camregs"
+    mv -fT "$output/s5k3m3-tele.camregs" "$srcdir/s5k3m3-tele.camregs"
+    mv -fT "$output/s5k3m3-ultrawide.camregs" "$srcdir/s5k3m3-ultrawide.camregs"
+    rmdir "$output"
+}
+
+package() {
+    install -Dm644 "$srcdir/imx563.camregs" \
+        "$pkgdir/usr/lib/firmware/sony/xperia5/imx563.camregs"
+    install -Dm644 "$srcdir/s5k3m3-tele.camregs" \
+        "$pkgdir/usr/lib/firmware/sony/xperia5/s5k3m3-tele.camregs"
+    install -Dm644 "$srcdir/s5k3m3-ultrawide.camregs" \
+        "$pkgdir/usr/lib/firmware/sony/xperia5/s5k3m3-ultrawide.camregs"
+    install -Dm644 "$srcdir/70-xperia5-camera-dma.rules" \
+        "$pkgdir/usr/lib/udev/rules.d/70-xperia5-camera-dma.rules"
+}

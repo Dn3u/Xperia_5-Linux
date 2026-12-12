@@ -1,0 +1,50 @@
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -19,6 +19,7 @@
+ 	Agc();
+ 	~Agc() = default;
+ 
++	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+@@ -27,6 +28,8 @@
+ private:
+ 	void updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 			    double exposureMSV, bool startup);
++
++	bool fastSceneRecovery_ = false;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -74,6 +74,12 @@
+ {
+ }
+ 
++int Agc::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++{
++	fastSceneRecovery_ = tuningData["fastSceneRecovery"].get<bool>(false);
++	return 0;
++}
++
+ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
+ 			 double exposureMSV, bool startup)
+ {
+@@ -91,8 +97,11 @@
+ 	 * negative means too bright (decrease).
+ 	 */
+ 	const bool recoverHighlights = startup && error < -kStartupOverexposureError;
+-	const float proportional = recoverHighlights ? kStartupProportionalGain : kExpProportionalGain;
+-	const float maxStep = recoverHighlights ? kStartupMaxStep : kExpMaxStep;
++	/* Leave exposure steps near the target unchanged to avoid oscillation. */
++	const bool recoverScene = fastSceneRecovery_ && std::abs(error) >= 0.85;
++	const bool rapidCorrection = recoverHighlights || recoverScene;
++	const float proportional = rapidCorrection ? kStartupProportionalGain : kExpProportionalGain;
++	const float maxStep = rapidCorrection ? kStartupMaxStep : kExpMaxStep;
+ 	const float step = std::clamp(static_cast<float>(error) * proportional,
+ 				     -maxStep, maxStep);
+ 	float factor = 1.0f + step;

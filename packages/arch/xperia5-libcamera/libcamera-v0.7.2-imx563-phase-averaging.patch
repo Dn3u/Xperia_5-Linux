@@ -1,0 +1,253 @@
+diff --git a/src/libcamera/pipeline/simple/imx563_pdaf.cpp b/src/libcamera/pipeline/simple/imx563_pdaf.cpp
+index b314c99..e6de16e 100644
+--- a/src/libcamera/pipeline/simple/imx563_pdaf.cpp
++++ b/src/libcamera/pipeline/simple/imx563_pdaf.cpp
+@@ -14,12 +14,8 @@ constexpr int stride = 5040;
+ constexpr int phaseRows = 756;
+ constexpr int embeddedRows = 2;
+ constexpr int phaseColumns = 2016;
+-constexpr int width = 152;
+-constexpr int height = 84;
+ constexpr int maxShift = 7;
+ 
+-using Grid = std::array<std::array<int16_t, width - 4>, height>;
+-
+ int sample(Span<const uint8_t> data, int row, int pair, int aperture)
+ {
+ 	/* Two adjacent packed CSI-2 RAW10 samples form an aperture pair. */
+@@ -34,13 +30,14 @@ struct Correlation {
+ 	double texture;
+ };
+ 
++template<typename Grid>
+ Correlation correlate(const Grid &left, const Grid &right, int dx, int dy)
+ {
+ 	double a = 0, b = 0, aa = 0, bb = 0, ab = 0;
+ 	unsigned int count = 0;
+ 
+-	for (int y = 9; y < height - 9; y += 2) {
+-		for (int x = 9; x < width - 13; x += 2) {
++	for (int y = 9; y < static_cast<int>(left.size()) - 9; y += 2) {
++		for (int x = 9; x < static_cast<int>(left.front().size()) - 9; x += 2) {
+ 			const int l = left[y][x];
+ 			const int r = right[y + dy][x + dx];
+ 			a += l;
+@@ -61,20 +58,10 @@ Correlation correlate(const Grid &left, const Grid &right, int dx, int dy)
+ 		 std::sqrt(std::min(varA, varB) / count) };
+ }
+ 
+-std::optional<double> measureWindow(Span<const uint8_t> payload, int x0, int y0)
+-{
+-	Grid left, right;
+-	for (int y = 0; y < height; y++) {
+-		for (int x = 0; x < width - 4; x++) {
+-			const int column = x0 + x;
+-			const int row = y0 + y;
+-			left[y][x] = sample(payload, row, column + 4, 0) -
+-				     sample(payload, row, column, 0);
+-			right[y][x] = sample(payload, row, column + 4, 1) -
+-				      sample(payload, row, column, 1);
+-		}
+-	}
++} /* namespace */
+ 
++std::optional<double> Imx563Pdaf::measureWindow(const Grid &left, const Grid &right)
++{
+ 	std::array<Correlation, maxShift * 2 + 1> horizontal, vertical;
+ 	for (int shift = -maxShift; shift <= maxShift; shift++) {
+ 		horizontal[shift + maxShift] = correlate(left, right, shift, 0);
+@@ -86,7 +73,8 @@ std::optional<double> measureWindow(Span<const uint8_t> payload, int x0, int y0)
+ 					     return a.coefficient < b.coefficient;
+ 				     });
+ 	const int dm = best - horizontal.begin() - maxShift;
+-	if (std::abs(dm) == maxShift || best->coefficient < 0.55 || best->texture < 1.0)
++	if (std::abs(dm) == maxShift || best->coefficient < 0.55 ||
++	    best->texture < framesPerBatch)
+ 		return {};
+ 
+ 	for (int shift = -maxShift; shift <= maxShift; shift++) {
+@@ -107,37 +95,63 @@ std::optional<double> measureWindow(Span<const uint8_t> payload, int x0, int y0)
+ 	return dm + std::clamp(0.5 * (before - after) / curvature, -0.5, 0.5);
+ }
+ 
+-} /* namespace */
+-
+-std::optional<double> imx563PhaseDisplacement(Span<const uint8_t> payload)
++std::optional<double> Imx563Pdaf::observe(Span<const uint8_t> payload)
+ {
+-	if (payload.size() != stride * (phaseRows + embeddedRows))
++	if (payload.size() != stride * (phaseRows + embeddedRows)) {
++		reset();
+ 		return {};
++	}
+ 
+ 	constexpr int x = (phaseColumns - width) / 2;
+ 	constexpr int y = (phaseRows - height) / 2;
+-	const auto center = measureWindow(payload, x, y);
+-	if (center)
++	constexpr std::array<std::array<int, 2>, windowCount> offsets{ {
++		{ 0, 0 }, { -256, -120 }, { 256, -120 },
++		{ -256, 120 }, { 256, 120 },
++	} };
++	for (unsigned int window = 0; window < windowCount; ++window) {
++		for (int row = 0; row < height; ++row) {
++			for (int col = 0; col < width - 4; ++col) {
++				const int sx = x + offsets[window][0] + col;
++				const int sy = y + offsets[window][1] + row;
++				for (int side = 0; side < 2; ++side)
++					sums_[window][side][row][col] +=
++						sample(payload, sy, sx + 4, side) -
++						sample(payload, sy, sx, side);
++			}
++		}
++	}
++	if (++frames_ < framesPerBatch)
++		return {};
++
++	const auto center = measureWindow(sums_[0][0], sums_[0][1]);
++	if (center) {
++		reset();
+ 		return center;
++	}
+ 
+ 	/* Use nearby textured areas only if independent windows agree. */
+ 	double minimum = maxShift, maximum = -maxShift, sum = 0;
+ 	unsigned int count = 0;
+-	for (int dy : { -120, 120 }) {
+-		for (int dx : { -256, 256 }) {
+-			const auto shift = measureWindow(payload, x + dx, y + dy);
+-			if (shift) {
+-				minimum = std::min(minimum, *shift);
+-				maximum = std::max(maximum, *shift);
+-				sum += *shift;
+-				++count;
+-			}
++	for (unsigned int window = 1; window < windowCount; ++window) {
++		const auto shift = measureWindow(sums_[window][0], sums_[window][1]);
++		if (shift) {
++			minimum = std::min(minimum, *shift);
++			maximum = std::max(maximum, *shift);
++			sum += *shift;
++			++count;
+ 		}
+ 	}
+ 
++	reset();
+ 	if (count < 2 || maximum - minimum > 0.8)
+ 		return {};
+ 	return sum / count;
+ }
+ 
++void Imx563Pdaf::reset()
++{
++	sums_ = {};
++	frames_ = 0;
++}
++
+ } /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/simple/imx563_pdaf.h b/src/libcamera/pipeline/simple/imx563_pdaf.h
+index 248abfb..4c04fcb 100644
+--- a/src/libcamera/pipeline/simple/imx563_pdaf.h
++++ b/src/libcamera/pipeline/simple/imx563_pdaf.h
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ #pragma once
+ 
++#include <array>
+ #include <optional>
+ #include <stdint.h>
+ 
+@@ -8,6 +9,23 @@
+ 
+ namespace libcamera {
+ 
+-std::optional<double> imx563PhaseDisplacement(Span<const uint8_t> payload);
++class Imx563Pdaf
++{
++public:
++	std::optional<double> observe(Span<const uint8_t> payload);
++	void reset();
++
++private:
++	static constexpr int width = 152;
++	static constexpr int height = 84;
++	static constexpr unsigned int windowCount = 5;
++	static constexpr unsigned int framesPerBatch = 3;
++
++	using Grid = std::array<std::array<int16_t, width - 4>, height>;
++	static std::optional<double> measureWindow(const Grid &left, const Grid &right);
++
++	std::array<std::array<Grid, 2>, windowCount> sums_{};
++	unsigned int frames_ = 0;
++};
+ 
+ } /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index b4075f5..c40a0c7 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -431,6 +431,7 @@ private:
+ 	unsigned int phasePairs_ = 0;
+ 	uint64_t phaseMaxSkew_ = 0;
+ 	bool phaseAf_ = false;
++	std::unique_ptr<Imx563Pdaf> imx563Pdaf_;
+ 	std::unique_ptr<TelePdaf> telePdaf_;
+ 	unsigned int teleStride_ = 0;
+ 	double teleBrightness_ = 0;
+@@ -717,7 +718,9 @@ int SimpleCameraData::init()
+ 		else
+ 			LOG(SimplePipeline, Warning) << "Telephoto PDAF calibration unavailable";
+ 	}
+-	phaseAf_ = experimentalPhase && (sensor_->model() == "imx563" || telePdaf_);
++	if (experimentalPhase && sensor_->model() == "imx563")
++		imx563Pdaf_ = std::make_unique<Imx563Pdaf>();
++	phaseAf_ = imx563Pdaf_ || telePdaf_;
+ 	if (phaseAf_) {
+ 		ControlInfoMap::Map controlsMap(controlInfo_.begin(), controlInfo_.end());
+ 		const ControlValue autoMode[] = { int32_t{ controls::AfModeAuto } };
+@@ -1080,6 +1083,8 @@ void SimpleCameraData::releasePhaseCapture()
+ 	phaseMaxSkew_ = 0;
+ 	phaseFrames_.clear();
+ 	imageFrames_.clear();
++	if (imx563Pdaf_)
++		imx563Pdaf_->reset();
+ 	if (telePdaf_)
+ 		telePdaf_->reset();
+ }
+@@ -1140,8 +1145,8 @@ void SimpleCameraData::phaseBufferReady(FrameBuffer *buffer)
+ 				const auto data = mapping.planes()[0].first(phaseSize_);
+ 				if (telePdaf_)
+ 					frame.tele.assign(data.begin(), data.end());
+-				else
+-					frame.displacement = imx563PhaseDisplacement(data);
++				else if (imx563Pdaf_)
++					frame.displacement = imx563Pdaf_->observe(data);
+ 			}
+ 		}
+ 		phaseFrames_.push_back(std::move(frame));
+@@ -1195,7 +1200,7 @@ void SimpleCameraData::matchPhaseFrames()
+ void SimpleCameraData::processFocusControls(Request *request, uint64_t timestamp)
+ {
+ 	const auto trigger = request->controls().get(controls::AfTrigger);
+-	const uint64_t deadline = telePdaf_ ? 12'000'000'000ULL : 3'000'000'000ULL;
++	const uint64_t deadline = telePdaf_ ? 12'000'000'000ULL : 5'000'000'000ULL;
+ 	if (trigger == controls::AfTriggerCancel &&
+ 	    afState_ == controls::AfStateScanning) {
+ 		afState_ = controls::AfStateIdle;
+@@ -1209,6 +1214,8 @@ void SimpleCameraData::processFocusControls(Request *request, uint64_t timestamp
+ 		afMoves_ = 0;
+ 		afObservations_ = 0;
+ 		afSampleCount_ = 0;
++		if (imx563Pdaf_)
++			imx563Pdaf_->reset();
+ 		if (telePdaf_) {
+ 			telePdaf_->reset();
+ 			teleFocus_ = {};
+@@ -1275,6 +1282,7 @@ void SimpleCameraData::processPhaseObservation(double phase)
+ 		<< "IMX563 phase " << phase << " moves lens from " << *actual << " to " << next;
+ 	++afMoves_;
+ 	afSettlingFrames_ = 5;
++	imx563Pdaf_->reset();
+ }
+ 
+ bool SimpleCameraData::moveTeleFocus(int target)

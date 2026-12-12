@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+
+for name in /sys/class/remoteproc/remoteproc*/name; do
+    if grep -qx adsp "$name"; then
+        state=${name%/name}/state
+        case "$(cat "$state")" in
+            running) exit 0 ;;
+            offline) printf 'start\n' >"$state"; exit 0 ;;
+        esac
+        printf 'Unexpected ADSP state: %s\n' "$(cat "$state")" >&2
+        exit 1
+    fi
+done
+printf 'The ADSP remote processor is unavailable\n' >&2
+exit 1

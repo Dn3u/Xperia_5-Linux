@@ -1,0 +1,14 @@
+[Unit]
+Description=Xperia 5 Qualcomm LOC NMEA relay
+Requires=xperia5-gnss.socket
+After=xperia5-gnss.socket
+
+[Service]
+ExecStart=/usr/libexec/xperia5-gnss
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_QIPCRTR
+TimeoutStopSec=50s

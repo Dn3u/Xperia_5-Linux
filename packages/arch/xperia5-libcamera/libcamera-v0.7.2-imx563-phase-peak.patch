@@ -1,0 +1,86 @@
+diff --git a/src/libcamera/pipeline/simple/imx563_pdaf.cpp b/src/libcamera/pipeline/simple/imx563_pdaf.cpp
+index e6de16e..3b68ad3 100644
+--- a/src/libcamera/pipeline/simple/imx563_pdaf.cpp
++++ b/src/libcamera/pipeline/simple/imx563_pdaf.cpp
+@@ -68,31 +68,60 @@ std::optional<double> Imx563Pdaf::measureWindow(const Grid &left, const Grid &ri
+ 		vertical[shift + maxShift] = correlate(left, right, 0, shift);
+ 	}
+ 
+-	auto best = std::max_element(horizontal.begin(), horizontal.end(),
+-				     [](const Correlation &a, const Correlation &b) {
+-					     return a.coefficient < b.coefficient;
+-				     });
+-	const int dm = best - horizontal.begin() - maxShift;
+-	if (std::abs(dm) == maxShift || best->coefficient < 0.55 ||
+-	    best->texture < framesPerBatch)
+-		return {};
+-
+-	for (int shift = -maxShift; shift <= maxShift; shift++) {
+-		if (std::abs(shift - dm) > 1 &&
+-		    best->coefficient - horizontal[shift + maxShift].coefficient < 0.035)
++	using Scores = std::array<Correlation, maxShift * 2 + 1>;
++	const auto peak = [](const Scores &scores) {
++		return std::max_element(scores.begin(), scores.end(),
++					[](const Correlation &a, const Correlation &b) {
++						return a.coefficient < b.coefficient;
++					});
++	};
++
++	const auto fit = [&peak](const Scores &xScores,
++				const Scores &yScores) -> std::optional<double> {
++		const auto best = peak(xScores);
++		const int dm = best - xScores.begin() - maxShift;
++		if (std::abs(dm) == maxShift || best->coefficient < 0.55 ||
++		    best->texture < framesPerBatch)
+ 			return {};
+-		if (std::abs(shift) + std::abs(dm) > 1 &&
+-		    best->coefficient - vertical[shift + maxShift].coefficient < 0.035)
++
++		for (int shift = -maxShift; shift <= maxShift; shift++) {
++			if (std::abs(shift - dm) > 1 &&
++			    best->coefficient - xScores[shift + maxShift].coefficient < 0.035)
++				return {};
++			if (std::abs(shift) + std::abs(dm) > 1 &&
++			    best->coefficient - yScores[shift + maxShift].coefficient < 0.035)
++				return {};
++		}
++
++		const double before = (best - 1)->coefficient;
++		const double after = (best + 1)->coefficient;
++		const double curvature = before + after - 2 * best->coefficient;
++		if (curvature >= -1e-6)
+ 			return {};
+-	}
+ 
+-	const double before = (best - 1)->coefficient;
+-	const double after = (best + 1)->coefficient;
+-	const double curvature = before + after - 2 * best->coefficient;
+-	if (curvature >= -1e-6)
+-		return {};
++		return dm + std::clamp(0.5 * (before - after) / curvature, -0.5, 0.5);
++	};
++
++	const int rawShift = peak(horizontal) - horizontal.begin() - maxShift;
++	/*
++	 * On the module, two adjacent correlation peaks can compete near
++	 * focus. Try their weighted average before the unfiltered fit.
++	 */
++	if (std::abs(rawShift) <= 2) {
++		const auto smooth = [](const Scores &scores) {
++			Scores filtered = scores;
++			for (unsigned int i = 1; i + 1 < scores.size(); ++i)
++				filtered[i].coefficient = (scores[i - 1].coefficient +
++							   2 * scores[i].coefficient +
++							   scores[i + 1].coefficient) / 4;
++			return filtered;
++		};
++		const auto refined = fit(smooth(horizontal), smooth(vertical));
++		if (refined && std::abs(*refined - rawShift) <= 1.25)
++			return refined;
++	}
+ 
+-	return dm + std::clamp(0.5 * (before - after) / curvature, -0.5, 0.5);
++	return fit(horizontal, vertical);
+ }
+ 
+ std::optional<double> Imx563Pdaf::observe(Span<const uint8_t> payload)

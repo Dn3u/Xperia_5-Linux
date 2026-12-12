@@ -1,0 +1,28 @@
+pkgname=xperia5-camera
+pkgver=0.1.0
+pkgrel=4
+pkgdesc='JPEG and MP4 capture for Sony Xperia 5 on Linux'
+arch=(aarch64)
+license=(MIT)
+depends=(qt6-base python-gobject "gstreamer>=1.28" gst-plugin-libcamera gst-plugins-base gst-plugins-good gst-plugins-bad)
+optdepends=('iio-sensor-proxy: automatic capture orientation')
+makedepends=(gcc pkgconf)
+source=(camera-window.cpp org.xperia5.Camera.desktop xperia5-camera-capture)
+sha256sums=('22db5e821e8fbea2649b26686d2b913a3f6513dc753e2ffcc74dcf275f76a18d'
+            '7d6f4d639751f06e17ac5b69291f3ec7436730f0eeabc93aaa1d0b1e31f5e420'
+            '185d2e702a3b9974053c99ac021e5f9821124d578f50a86c6a4ddbeeadd2d773')
+
+build() {
+    local qt_flags
+    qt_flags=$(pkg-config --cflags --libs Qt6Widgets Qt6DBus)
+    "$(pkg-config --variable=libexecdir Qt6Core)/moc" "$srcdir/camera-window.cpp" \
+        -o "$srcdir/camera-window.moc"
+    ${CXX:-c++} $CPPFLAGS $CXXFLAGS -std=c++20 -fPIC -Wall -Wextra -ffile-prefix-map="$srcdir=." \
+        "$srcdir/camera-window.cpp" $LDFLAGS $qt_flags -o "$srcdir/xperia5-camera"
+}
+
+package() {
+    install -Dm0755 "$srcdir/xperia5-camera" "$pkgdir/usr/bin/xperia5-camera"
+    install -Dm0755 "$srcdir/xperia5-camera-capture" "$pkgdir/usr/libexec/xperia5-camera-capture"
+    install -Dm0644 "$srcdir/org.xperia5.Camera.desktop" "$pkgdir/usr/share/applications/org.xperia5.Camera.desktop"
+}

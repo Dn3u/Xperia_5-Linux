@@ -1,0 +1,123 @@
+diff --git a/libfprint/fp-context.c b/libfprint/fp-context.c
+index 70d4062..0e38dea 100644
+--- a/libfprint/fp-context.c
++++ b/libfprint/fp-context.c
+@@ -479,6 +479,7 @@ fp_context_enumerate (FpContext *context)
+ 
+     g_autoptr(GList) spidev_devices = g_udev_client_query_by_subsystem (udev_client, "spidev");
+     g_autoptr(GList) hidraw_devices = g_udev_client_query_by_subsystem (udev_client, "hidraw");
++    g_autoptr(GList) tee_devices = g_udev_client_query_by_subsystem (udev_client, "tee");
+ 
+     /* for each potential driver, try to match all requested resources. */
+     for (i = 0; i < priv->drivers->len; i++)
+@@ -492,7 +493,7 @@ fp_context_enumerate (FpContext *context)
+ 
+         for (entry = cls->id_table; entry->udev_types; entry++)
+           {
+-            GList *matched_spidev = NULL, *matched_hidraw = NULL;
++            GList *matched_spidev = NULL, *matched_hidraw = NULL, *matched_tee = NULL;
+ 
+             if (entry->udev_types & FPI_DEVICE_UDEV_SUBTYPE_SPIDEV)
+               {
+@@ -530,6 +531,22 @@ fp_context_enumerate (FpContext *context)
+                 if (matched_hidraw == NULL)
+                   continue;
+               }
++            if (entry->udev_types & FPI_DEVICE_UDEV_SUBTYPE_TEE)
++              {
++                for (matched_tee = tee_devices; matched_tee; matched_tee = matched_tee->next)
++                  {
++                    GUdevDevice *tee = matched_tee->data;
++                    g_autoptr(GUdevDevice) parent = g_udev_device_get_parent (tee);
++                    const gchar *name = g_udev_device_get_name (tee);
++
++                    if (parent && name && g_str_has_prefix (name, "tee") &&
++                        g_ascii_isdigit (name[3]) && g_udev_device_get_device_file (tee) &&
++                        g_strcmp0 (g_udev_device_get_name (parent), entry->tee_parent) == 0)
++                      break;
++                  }
++                if (!matched_tee)
++                  continue;
++              }
+             priv->pending_devices++;
+             g_async_initable_new_async (driver,
+                                         G_PRIORITY_LOW,
+@@ -551,12 +568,18 @@ fp_context_enumerate (FpContext *context)
+                 g_object_unref (matched_hidraw->data);
+                 hidraw_devices = g_list_delete_link (hidraw_devices, matched_hidraw);
+               }
++            if (matched_tee)
++              {
++                g_object_unref (matched_tee->data);
++                tee_devices = g_list_delete_link (tee_devices, matched_tee);
++              }
+           }
+       }
+ 
+-    /* free all unused elemnts in both lists */
++    /* Release devices not claimed by any driver. */
+     g_list_foreach (spidev_devices, (GFunc) g_object_unref, NULL);
+     g_list_foreach (hidraw_devices, (GFunc) g_object_unref, NULL);
++    g_list_foreach (tee_devices, (GFunc) g_object_unref, NULL);
+   }
+ #endif
+ 
+diff --git a/libfprint/fpi-device.h b/libfprint/fpi-device.h
+index b17c10d..2d58a09 100644
+--- a/libfprint/fpi-device.h
++++ b/libfprint/fpi-device.h
+@@ -28,12 +28,14 @@
+  * FpiDeviceUdevSubtypeFlags:
+  * @FPI_DEVICE_UDEV_SUBTYPE_SPIDEV: The device requires an spidev node
+  * @FPI_DEVICE_UDEV_SUBTYPE_HIDRAW: The device requires a hidraw node
++ * @FPI_DEVICE_UDEV_SUBTYPE_TEE: The device requires a TEE client node
+  *
+  * Bitfield of required hardware resources for a udev-backed device.
+  */
+ typedef enum {
+   FPI_DEVICE_UDEV_SUBTYPE_SPIDEV = 1 << 0,
+   FPI_DEVICE_UDEV_SUBTYPE_HIDRAW = 1 << 1,
++  FPI_DEVICE_UDEV_SUBTYPE_TEE = 1 << 2,
+ } FpiDeviceUdevSubtypeFlags;
+ 
+ /**
+@@ -45,6 +47,7 @@ typedef enum {
+  * @udev_types: Subtypes for udev-based devices
+  * @spi_acpi_id: ACPI ID (for SPI devices)
+  * @hid_id: HID device identifier (for HID devices)
++ * @tee_parent: Parent device name (for TEE clients)
+  *
+  * An entry in the table of supported hardware. For USB devices, the product ID
+  * and vendor ID should be provided. The optional @driver_data field defaults
+@@ -71,6 +74,7 @@ struct _FpIdEntry
+         guint pid;
+         guint vid;
+       } hid_id;
++      const gchar              *tee_parent;
+     };
+   };
+   guint64 driver_data;
+diff --git a/libfprint/meson.build b/libfprint/meson.build
+index f11533c..9725c48 100644
+--- a/libfprint/meson.build
++++ b/libfprint/meson.build
+@@ -117,6 +117,7 @@ driver_sources = {
+     'etes603' : files('drivers/etes603.c'),
+     'egis0570' : files('drivers/egis0570.c'),
+     'egismoc' : files('drivers/egismoc/egismoc.c'),
++    'egiset580' : files('drivers/egiset580.c'),
+     'egis_etu905' : files('drivers/egismoc/egis_etu905.c'),
+     'vfs0050' : files('drivers/vfs0050.c'),
+     'elan' : files('drivers/elan.c'),
+diff --git a/meson.build b/meson.build
+index ab09dc1..12275e8 100644
+--- a/meson.build
++++ b/meson.build
+@@ -131,6 +131,7 @@ drivers_info = {
+     'etes603': {},
+     'egis0570': {},
+     'egismoc': {},
++    'egiset580': { 'helper': ['udev'] },
+     'egis_etu905': {},
+     'vcom5s': {},
+     'synaptics': {},

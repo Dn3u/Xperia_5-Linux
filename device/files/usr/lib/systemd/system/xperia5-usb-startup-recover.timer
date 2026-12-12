@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Xperia 5 USB gadget once after boot
+
+[Timer]
+OnBootSec=10s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

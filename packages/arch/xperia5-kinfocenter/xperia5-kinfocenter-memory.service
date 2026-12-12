@@ -1,0 +1,8 @@
+[Unit]
+Description=KInfoCenter hardware information on Xperia 5
+
+[Service]
+Type=dbus
+BusName=org.kde.kinfocenter.dmidecode
+ExecStart=/usr/lib/kf6/kauth/kinfocenter-dmidecode-helper
+BindReadOnlyPaths=/usr/libexec/xperia5-kinfocenter-memory:/usr/bin/dmidecode

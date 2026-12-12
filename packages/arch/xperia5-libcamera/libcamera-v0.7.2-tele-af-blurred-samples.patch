@@ -1,0 +1,64 @@
+libcamera: simple: advance telephoto scans through blurred positions
+
+--- a/src/libcamera/pipeline/simple/tele_pdaf.h
++++ b/src/libcamera/pipeline/simple/tele_pdaf.h
+@@ -38,6 +38,7 @@
+ 
+ 	std::array<std::array<uint16_t, 17 * 13>, 2> gains_{};
+ 	std::vector<Frame> frames_;
++	unsigned int blurredFrames_ = 0;
+ };
+ 
+ } /* namespace libcamera */
+--- a/src/libcamera/pipeline/simple/tele_pdaf.cpp
++++ b/src/libcamera/pipeline/simple/tele_pdaf.cpp
+@@ -21,6 +21,7 @@
+ constexpr int phaseRows = 736;
+ constexpr int phaseColumns = 128;
+ constexpr unsigned int batchSize = 6;
++constexpr double minimumBrightness = 22;
+ 
+ struct Window {
+ 	int left, top, right, bottom;
+@@ -193,7 +194,7 @@
+ 	}
+ 
+ 	Image image{ {}, brightness / count, texture / count, 0 };
+-	if (image.brightness < 22 || image.texture < 1.5)
++	if (image.brightness < minimumBrightness || image.texture < 1.5)
+ 		return image;
+ 
+ 	image.reference.resize(refWidth * refHeight);
+@@ -221,11 +222,22 @@
+ 
+ std::optional<TelePdaf::Result> TelePdaf::addPair(Image image, std::vector<uint8_t> phase)
+ {
+-	if (image.reference.size() != refWidth * refHeight ||
+-	    phase.size() != phaseStride * phaseRows) {
++	if (phase.size() != phaseStride * phaseRows ||
++	    image.brightness < minimumBrightness) {
+ 		reset();
+ 		return {};
+ 	}
++
++	if (image.reference.size() != refWidth * refHeight) {
++		/* A bright but blurred position is a valid low-detail scan sample. */
++		frames_.clear();
++		if (++blurredFrames_ < batchSize)
++			return {};
++		reset();
++		return Result{};
++	}
++
++	blurredFrames_ = 0;
+ 	frames_.push_back({ std::move(image), std::move(phase) });
+ 	if (frames_.size() < batchSize)
+ 		return {};
+@@ -315,6 +327,7 @@
+ void TelePdaf::reset()
+ {
+ 	frames_.clear();
++	blurredFrames_ = 0;
+ }
+ 
+ } /* namespace libcamera */

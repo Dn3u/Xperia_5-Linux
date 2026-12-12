@@ -1,0 +1,61 @@
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -432,7 +432,7 @@
+ 
+ 	struct MainFocusCheck {
+ 		static constexpr int step = 24;
+-		static constexpr int radius = 4 * step;
++		static constexpr int radius = 2 * step;
+ 		static constexpr int extendedRadius = 7 * step;
+ 
+ 		int candidate = 0;
+@@ -460,7 +460,7 @@
+ 	};
+ 
+ 	struct MainPhaseSearch {
+-		static constexpr unsigned int waitFrames = 18;
++		static constexpr unsigned int waitFrames = 12;
+ 		int initial = 0;
+ 		std::array<int, 4> positions{};
+ 		unsigned int next = 0;
+@@ -1446,7 +1446,7 @@
+ 
+ 	/* A failed scan in darkness should be retried when usable image data returns. */
+ 	if (darkFrames_ == 12) {
+-		if (++recoveredFrames_ >= 12) {
++		if (++recoveredFrames_ >= (imx563Pdaf_ ? 5U : 12U)) {
+ 			LOG(SimplePipeline, Info) << "PDAF recheck after scene recovery";
+ 			beginFocusScan(image.timestamp, 4);
+ 		}
+@@ -1482,14 +1482,18 @@
+ 	}
+ 
+ 	/* An optical change can still trigger a scan when phase is ambiguous. */
+-	if (detail >= *continuousDetail_ * 0.8 && detail <= *continuousDetail_ * 1.25) {
++	const double lowDetailRatio = imx563Pdaf_ ? 0.85 : 0.80;
++	const bool detailDropped = detail < *continuousDetail_ * lowDetailRatio;
++	if (!detailDropped && detail <= *continuousDetail_ * 1.25) {
+ 		defocusedFrames_ = 0;
+ 		return;
+ 	}
+ 
+-	if (++defocusedFrames_ == 12) {
++	/* In continuous AF, react to a confirmed loss of detail before a scene change. */
++	const unsigned int frames = imx563Pdaf_ && detailDropped ? 5 : 12;
++	if (++defocusedFrames_ >= frames) {
+ 		LOG(SimplePipeline, Info) << "PDAF recheck after sustained detail change";
+-		beginFocusScan(image.timestamp, 4);
++		beginFocusScan(image.timestamp, imx563Pdaf_ ? 2 : 4);
+ 	}
+ }
+ 
+@@ -1577,7 +1581,7 @@
+ 
+ 		if (afState_ == controls::AfStateIdle &&
+ 		    afPauseState_ == controls::AfPauseStateRunning)
+-			beginFocusScan(timestamp, 24);
++			beginFocusScan(timestamp, imx563Pdaf_ ? 12 : 24);
+ 	} else if (trigger == controls::AfTriggerCancel &&
+ 		   afState_ == controls::AfStateScanning) {
+ 		afState_ = controls::AfStateIdle;

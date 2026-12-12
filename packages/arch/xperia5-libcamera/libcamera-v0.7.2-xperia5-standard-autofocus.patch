@@ -1,0 +1,459 @@
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index ae9b754..6184bc3 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -306,6 +306,7 @@ public:
+ 	void imageBufferReady(FrameBuffer *buffer);
+ 	void clearIncompleteRequests();
+ 	int preparePhaseCapture();
++	void resetFocusControls(const ControlList *controls);
+ 	void stopPhaseCapture();
+ 	void releasePhaseCapture();
+ 	void configurePhaseInput(const V4L2DeviceFormat &format);
+@@ -392,7 +393,10 @@ private:
+ 	void startPhaseCapture(FrameBuffer *buffer);
+ 	void phaseBufferReady(FrameBuffer *buffer);
+ 	void matchPhaseFrames();
++	MediaLink *phaseMetadataLink() const;
+ 	void processFocusControls(Request *request, uint64_t timestamp);
++	void beginFocusScan(uint64_t timestamp, unsigned int settlingFrames);
++	void monitorFocus(double detail, uint64_t timestamp);
+ 	void processPhaseObservation(double phase);
+ 	void processTeleFocus(const TelePdaf::Result &observation);
+ 	bool moveTeleFocus(int position);
+@@ -454,6 +458,11 @@ private:
+ 	double teleBrightness_ = 0;
+ 	double teleTexture_ = 0;
+ 	TeleFocusSearch teleFocus_;
++	int32_t afMode_ = controls::AfModeContinuous;
++	int32_t afPauseState_ = controls::AfPauseStateRunning;
++	uint64_t afPausedAt_ = 0;
++	std::optional<double> continuousDetail_;
++	unsigned int defocusedFrames_ = 0;
+ 	int32_t afState_ = controls::AfStateIdle;
+ 	uint64_t afStartedAt_ = 0;
+ 	unsigned int afSettlingFrames_ = 0;
+@@ -721,10 +730,18 @@ int SimpleCameraData::init()
+ 	video_ = pipe->video(entities_.back().entity);
+ 	ASSERT(video_);
+ 
+-	const bool experimentalPhase = utils::secure_getenv("LIBCAMERA_SIMPLE_XPERIA5_PHASE") &&
+-				       sensor_->focusLens() &&
+-				       entities_.back().entity->name() == "msm_vfe0_video0";
+-	if (experimentalPhase && sensor_->model() == "s5k3m3") {
++	bool phaseAvailable = false;
++	if (sensor_->focusLens() && sensor_->focusLens()->model() == "sony-vulture-vcm" &&
++	    entities_.back().entity->name() == "msm_vfe0_video0") {
++		if (MediaLink *link = phaseMetadataLink()) {
++			const MediaPad *output = link->sink()->entity()->getPadByIndex(1);
++			if (output && output->links().size() == 1) {
++				V4L2VideoDevice capture(output->links().front()->sink()->entity());
++				phaseAvailable = capture.open() == 0 && capture.caps().isMetaCapture();
++			}
++		}
++	}
++	if (phaseAvailable && sensor_->model() == "s5k3m3") {
+ 		File factory("/sys/bus/nvmem/devices/xperia5-tele-calibration/nvmem");
+ 		std::array<uint8_t, 0x1000> contents;
+ 		auto tele = std::make_unique<TelePdaf>();
+@@ -735,13 +752,17 @@ int SimpleCameraData::init()
+ 		else
+ 			LOG(SimplePipeline, Warning) << "Telephoto PDAF calibration unavailable";
+ 	}
+-	if (experimentalPhase && sensor_->model() == "imx563")
++	if (phaseAvailable && sensor_->model() == "imx563")
+ 		imx563Pdaf_ = std::make_unique<Imx563Pdaf>();
+ 	phaseAf_ = imx563Pdaf_ || telePdaf_;
+ 	if (phaseAf_) {
+ 		ControlInfoMap::Map controlsMap(controlInfo_.begin(), controlInfo_.end());
+-		const ControlValue autoMode[] = { int32_t{ controls::AfModeAuto } };
+-		controlsMap.emplace(&controls::AfMode, ControlInfo(autoMode));
++		const ControlValue modes[] = {
++			int32_t{ controls::AfModeAuto }, int32_t{ controls::AfModeContinuous },
++		};
++		controlsMap.emplace(&controls::AfMode,
++				    ControlInfo(modes, controls::AfModeContinuous));
++		controlsMap.emplace(&controls::AfPause, ControlInfo(controls::AfPauseValues));
+ 		controlsMap.emplace(&controls::AfTrigger, ControlInfo(controls::AfTriggerValues));
+ 		controlInfo_ = ControlInfoMap(std::move(controlsMap), controls::controls);
+ 	}
+@@ -989,84 +1010,85 @@ int SimpleCameraData::setupFormats(V4L2SubdeviceFormat *format,
+ 	return 0;
+ }
+ 
+-int SimpleCameraData::preparePhaseCapture()
++MediaLink *SimpleCameraData::phaseMetadataLink() const
+ {
+-	if (!utils::secure_getenv("LIBCAMERA_SIMPLE_XPERIA5_PHASE") ||
+-	    !sensor_->focusLens() || entities_.back().entity->name() != "msm_vfe0_video0")
+-		return 0;
+-
+-	/*
+-	 * The Xperia 5 CAMSS driver exposes an alternate RDI for the
+-	 * sensor's CSI-2 metadata. Use it only in this opt-in experiment
+-	 * until there is a consumer for the captured payload.
+-	 */
+ 	auto csid = std::find_if(entities_.begin(), entities_.end(), [](const Entity &e) {
+ 		return e.entity->name() == "msm_csid0";
+ 	});
+ 	if (csid == entities_.end() || !csid->source)
+-		return 0;
++		return nullptr;
+ 
+ 	const MediaPad *source = csid->entity->getPadByIndex(2);
+ 	if (!source)
+-		return 0;
++		return nullptr;
+ 
+ 	for (MediaLink *link : source->links()) {
+-		MediaEntity *rdi = link->sink()->entity();
+-		if (rdi->name() != "msm_vfe0_rdi1")
+-			continue;
++		if (link->source() == source && link->sink()->entity()->name() == "msm_vfe0_rdi1")
++			return link;
++	}
+ 
+-		const MediaPad *rdiSource = rdi->getPadByIndex(1);
+-		if (!rdiSource || rdiSource->links().size() != 1)
+-			return -EINVAL;
+-		MediaEntity *capture = rdiSource->links().front()->sink()->entity();
+-		auto video = std::make_unique<V4L2VideoDevice>(capture);
+-		int ret = video->open();
+-		if (ret < 0)
+-			return ret;
+-		if (!video->caps().isMetaCapture())
+-			return 0;
++	return nullptr;
++}
+ 
+-		if (link->flags() & MEDIA_LNK_FL_ENABLED)
+-			return -EBUSY;
+-		ret = link->setEnabled(true);
+-		if (ret < 0)
+-			return ret;
+-		phaseLink_ = link;
+-		phaseVideo_ = std::move(video);
+-
+-		V4L2SubdeviceFormat format{};
+-		auto active = V4L2Subdevice::ActiveFormat;
+-		V4L2Subdevice *csidSubdev = pipe()->subdev(csid->entity);
+-		ret = csidSubdev->getFormat(csid->source->index(), &format, active);
+-		if (!ret)
+-			ret = csidSubdev->setFormat(source->index(), &format, active);
+-		if (ret < 0)
+-			return ret;
++int SimpleCameraData::preparePhaseCapture()
++{
++	if (!phaseAf_ || (!mainStride_ && !teleStride_))
++		return 0;
+ 
+-		auto rdiSubdev = std::make_unique<V4L2Subdevice>(rdi);
+-		ret = rdiSubdev->open();
+-		if (!ret)
+-			ret = rdiSubdev->setFormat(link->sink()->index(), &format, active);
+-		if (ret < 0)
+-			return ret;
++	MediaLink *link = phaseMetadataLink();
++	if (!link)
++		return 0;
+ 
+-		V4L2DeviceFormat meta{};
+-		meta.fourcc = V4L2PixelFormat(V4L2_META_FMT_GENERIC_8);
+-		ret = phaseVideo_->setFormat(&meta);
+-		if (ret < 0)
+-			return ret;
+-		const auto &plane = meta.planes[0];
+-		if (meta.fourcc != V4L2PixelFormat(V4L2_META_FMT_GENERIC_8) ||
+-		    meta.planesCount != 1 || !meta.size.height || !plane.bpl ||
+-		    uint64_t{ plane.bpl } * meta.size.height != plane.size)
+-			return -EINVAL;
++	MediaEntity *rdi = link->sink()->entity();
++	const MediaPad *rdiSource = rdi->getPadByIndex(1);
++	if (!rdiSource || rdiSource->links().size() != 1)
++		return -EINVAL;
++	MediaEntity *capture = rdiSource->links().front()->sink()->entity();
++	auto video = std::make_unique<V4L2VideoDevice>(capture);
++	int ret = video->open();
++	if (ret < 0)
++		return ret;
++	if (!video->caps().isMetaCapture())
++		return 0;
+ 
+-		phaseSize_ = plane.size;
+-		LOG(SimplePipeline, Info) << "CSI-2 phase metadata " << meta;
+-		return phaseVideo_->allocateBuffers(kPhaseBufferCount, &phaseBuffers_);
+-	}
++	if (link->flags() & MEDIA_LNK_FL_ENABLED)
++		return -EBUSY;
++	ret = link->setEnabled(true);
++	if (ret < 0)
++		return ret;
++	phaseLink_ = link;
++	phaseVideo_ = std::move(video);
+ 
+-	return 0;
++	V4L2SubdeviceFormat format{};
++	auto active = V4L2Subdevice::ActiveFormat;
++	V4L2Subdevice *csidSubdev = pipe()->subdev(link->source()->entity());
++	ret = csidSubdev->getFormat(1, &format, active);
++	if (!ret)
++		ret = csidSubdev->setFormat(link->source()->index(), &format, active);
++	if (ret < 0)
++		return ret;
++
++	auto rdiSubdev = std::make_unique<V4L2Subdevice>(rdi);
++	ret = rdiSubdev->open();
++	if (!ret)
++		ret = rdiSubdev->setFormat(link->sink()->index(), &format, active);
++	if (ret < 0)
++		return ret;
++
++	V4L2DeviceFormat meta{};
++	meta.fourcc = V4L2PixelFormat(V4L2_META_FMT_GENERIC_8);
++	ret = phaseVideo_->setFormat(&meta);
++	if (ret < 0)
++		return ret;
++	const auto &plane = meta.planes[0];
++	if (meta.fourcc != V4L2PixelFormat(V4L2_META_FMT_GENERIC_8) ||
++	    meta.planesCount != 1 || !meta.size.height || !plane.bpl ||
++	    uint64_t{ plane.bpl } * meta.size.height != plane.size)
++		return -EINVAL;
++
++	phaseSize_ = plane.size;
++	LOG(SimplePipeline, Info) << "CSI-2 phase metadata " << meta;
++	return phaseVideo_->allocateBuffers(kPhaseBufferCount, &phaseBuffers_);
+ }
+ 
+ void SimpleCameraData::stopPhaseCapture()
+@@ -1177,17 +1199,22 @@ void SimpleCameraData::startPhaseCapture(FrameBuffer *image)
+ 	}
+ 
+ 	ImageFrame frame{ image->metadata().timestamp, {}, {} };
+-	if ((teleStride_ || (mainStride_ && mainFocusCheck_)) && afState_ == controls::AfStateScanning &&
+-	    !afSettlingFrames_) {
++	const bool scanning = afState_ == controls::AfStateScanning &&
++			      afPauseState_ != controls::AfPauseStatePaused;
++	const bool monitor = afMode_ == controls::AfModeContinuous && !scanning &&
++			     afPauseState_ == controls::AfPauseStateRunning;
++	if (!afSettlingFrames_ &&
++	    ((teleStride_ && scanning) || (mainStride_ && mainFocusCheck_ && scanning) ||
++	     ((mainStride_ || teleStride_) && monitor))) {
+ 		MappedFrameBuffer mapping(image, MappedFrameBuffer::MapFlag::Read);
+ 		if (mapping.isValid() && image->metadata().planes().size() == 1 &&
+ 		    image->metadata().planes()[0].bytesused <= mapping.planes()[0].size()) {
+ 			DmaSyncer sync(image->planes()[0].fd, DmaSyncer::SyncType::Read);
+ 			const auto raw = mapping.planes()[0].first(image->metadata().planes()[0].bytesused);
+-			if (teleStride_)
++			if (teleStride_ && scanning)
+ 				frame.tele = TelePdaf::sampleImage(raw, teleStride_);
+ 			else
+-				frame.mainDetail = mainFocusDetail(raw, mainStride_);
++				frame.mainDetail = mainFocusDetail(raw, mainStride_ ? mainStride_ : teleStride_);
+ 		}
+ 	}
+ 	imageFrames_.push_back(std::move(frame));
+@@ -1202,7 +1229,8 @@ void SimpleCameraData::phaseBufferReady(FrameBuffer *buffer)
+ 	if (meta.status == FrameMetadata::FrameSuccess &&
+ 	    meta.planes().size() == 1 && meta.planes()[0].bytesused == phaseSize_) {
+ 		PhaseFrame frame{ meta.timestamp, {}, {} };
+-		if (phaseAf_ && afState_ == controls::AfStateScanning && !afSettlingFrames_) {
++		if (phaseAf_ && afState_ == controls::AfStateScanning &&
++		    afPauseState_ != controls::AfPauseStatePaused && !afSettlingFrames_) {
+ 			MappedFrameBuffer mapping(buffer, MappedFrameBuffer::MapFlag::Read);
+ 			if (mapping.isValid()) {
+ 				DmaSyncer sync(buffer->planes()[0].fd, DmaSyncer::SyncType::Read);
+@@ -1234,7 +1262,7 @@ void SimpleCameraData::matchPhaseFrames()
+ 			ImageFrame &imageFrame = imageFrames_.front();
+ 			PhaseFrame &phaseFrame = phaseFrames_.front();
+ 			if (phaseAf_ && afState_ == controls::AfStateScanning &&
+-			    image >= afStartedAt_) {
++			    afPauseState_ != controls::AfPauseStatePaused && image >= afStartedAt_) {
+ 				if (afSettlingFrames_) {
+ 					if (--afSettlingFrames_ == 0 && mainFocusCheck_ &&
+ 					    mainFocusCheck_->verified.has_value()) {
+@@ -1258,6 +1286,11 @@ void SimpleCameraData::matchPhaseFrames()
+ 					}
+ 				}
+ 			}
++			if (afMode_ == controls::AfModeContinuous &&
++			    afPauseState_ == controls::AfPauseStateRunning &&
++			    afState_ != controls::AfStateScanning && imageFrame.mainDetail)
++				monitorFocus(*imageFrame.mainDetail, image);
++
+ 			imageFrames_.pop_front();
+ 			phaseFrames_.pop_front();
+ 		} else if (image < phase) {
+@@ -1272,61 +1305,116 @@ void SimpleCameraData::matchPhaseFrames()
+ 		phaseFrames_.pop_front();
+ }
+ 
++void SimpleCameraData::resetFocusControls(const ControlList *initial)
++{
++	afMode_ = controls::AfModeContinuous;
++	if (initial)
++		afMode_ = initial->get(controls::AfMode).value_or(afMode_);
++	afState_ = controls::AfStateIdle;
++	afPauseState_ = controls::AfPauseStateRunning;
++	afSettlingFrames_ = defocusedFrames_ = 0;
++	continuousDetail_.reset();
++}
++
++void SimpleCameraData::monitorFocus(double detail, uint64_t timestamp)
++{
++	if (!continuousDetail_) {
++		continuousDetail_ = detail;
++		return;
++	}
++
++	/* Do not hunt on a fixed scene or on a brief change in lighting. */
++	if (detail >= *continuousDetail_ * 0.8 && detail <= *continuousDetail_ * 1.25) {
++		defocusedFrames_ = 0;
++		return;
++	}
++
++	if (++defocusedFrames_ >= 12)
++		beginFocusScan(timestamp, 4);
++}
++
++void SimpleCameraData::beginFocusScan(uint64_t timestamp, unsigned int settlingFrames)
++{
++	if (!phaseStarted_ || (!mainStride_ && !teleStride_)) {
++		afState_ = controls::AfStateFailed;
++		return;
++	}
++
++	afState_ = controls::AfStateScanning;
++	afStartedAt_ = timestamp;
++	afSettlingFrames_ = settlingFrames;
++	afMoves_ = afObservations_ = afSampleCount_ = defocusedFrames_ = 0;
++	mainFocusCheck_.reset();
++	continuousDetail_.reset();
++	if (imx563Pdaf_)
++		imx563Pdaf_->reset();
++	if (telePdaf_) {
++		telePdaf_->reset();
++		teleFocus_ = {};
++		teleBrightness_ = teleTexture_ = 0;
++	}
++	LOG(SimplePipeline, Info) << sensor_->model() << " PDAF scan started";
++}
++
+ void SimpleCameraData::processFocusControls(Request *request, uint64_t timestamp)
+ {
++	const auto mode = request->controls().get(controls::AfMode);
+ 	const auto trigger = request->controls().get(controls::AfTrigger);
++	const auto pause = request->controls().get(controls::AfPause);
+ 	const uint64_t deadline = telePdaf_ ? 12'000'000'000ULL : 7'000'000'000ULL;
+-	if (trigger == controls::AfTriggerCancel &&
+-	    afState_ == controls::AfStateScanning) {
+-		if (mainFocusCheck_)
+-			moveMainFocus(mainFocusCheck_->candidate);
++
++	if (mode && *mode != afMode_) {
++		resetFocusControls(&request->controls());
++		mainFocusCheck_.reset();
++	}
++
++	if (afMode_ == controls::AfModeContinuous) {
++		if (pause == controls::AfPauseImmediate) {
++			if (afPauseState_ != controls::AfPauseStatePaused)
++				afPausedAt_ = timestamp;
++			afPauseState_ = controls::AfPauseStatePaused;
++		} else if (pause == controls::AfPauseDeferred &&
++			   afPauseState_ == controls::AfPauseStateRunning) {
++			afPauseState_ = controls::AfPauseStatePausing;
++		} else if (pause == controls::AfPauseResume) {
++			if (afPauseState_ == controls::AfPauseStatePaused &&
++			    afState_ == controls::AfStateScanning)
++				afStartedAt_ += timestamp - afPausedAt_;
++			afPauseState_ = controls::AfPauseStateRunning;
++		}
++
++		if (afState_ == controls::AfStateIdle &&
++		    afPauseState_ == controls::AfPauseStateRunning)
++			beginFocusScan(timestamp, 24);
++	} else if (trigger == controls::AfTriggerCancel &&
++		   afState_ == controls::AfStateScanning) {
+ 		afState_ = controls::AfStateIdle;
+ 		mainFocusCheck_.reset();
+-		if (telePdaf_)
+-			telePdaf_->reset();
+ 	} else if (trigger == controls::AfTriggerStart &&
+ 		   afState_ != controls::AfStateScanning) {
+-		afState_ = controls::AfStateScanning;
+-		afStartedAt_ = timestamp;
+-		afSettlingFrames_ = 4;
+-		afMoves_ = 0;
+-		afObservations_ = 0;
+-		afSampleCount_ = 0;
+-		mainFocusCheck_.reset();
+-		if (imx563Pdaf_) {
+-			imx563Pdaf_->reset();
+-			if (!mainStride_)
+-				afState_ = controls::AfStateFailed;
+-		}
+-		if (telePdaf_) {
+-			telePdaf_->reset();
+-			teleFocus_ = {};
+-			teleBrightness_ = teleTexture_ = 0;
+-			if (!teleStride_)
+-				afState_ = controls::AfStateFailed;
+-		}
+-	} else if (afState_ == controls::AfStateScanning &&
+-		   timestamp > afStartedAt_ + deadline) {
++		beginFocusScan(timestamp, 4);
++	}
++
++	if (afState_ == controls::AfStateScanning &&
++	    afPauseState_ != controls::AfPauseStatePaused && timestamp > afStartedAt_ + deadline) {
+ 		afState_ = controls::AfStateFailed;
+-		if (telePdaf_) {
+-			LOG(SimplePipeline, Info)
+-				<< "Telephoto autofocus timed out with brightness " << teleBrightness_
+-				<< ", texture " << teleTexture_ << ", " << afMoves_ << " lens moves";
+-			telePdaf_->reset();
+-		} else if (mainFocusCheck_) {
+-			LOG(SimplePipeline, Info)
+-				<< "IMX563 optical verification timed out at sample "
+-				<< mainFocusCheck_->index;
++		if (mainFocusCheck_) {
+ 			moveMainFocus(mainFocusCheck_->candidate);
+ 			mainFocusCheck_.reset();
+-		} else {
+-			LOG(SimplePipeline, Info)
+-				<< "IMX563 phase autofocus timed out after " << afObservations_
+-				<< " accepted observations and " << afMoves_ << " lens moves";
+ 		}
++		afSettlingFrames_ = 0;
++		LOG(SimplePipeline, Info) << sensor_->model() << " PDAF scan timed out";
+ 	}
+ 
++	if (afPauseState_ == controls::AfPauseStatePausing &&
++	    afState_ != controls::AfStateScanning) {
++		afPauseState_ = controls::AfPauseStatePaused;
++		afPausedAt_ = timestamp;
++	}
++	request->_d()->metadata().set(controls::AfMode, afMode_);
+ 	request->_d()->metadata().set(controls::AfState, afState_);
++	if (afMode_ == controls::AfModeContinuous)
++		request->_d()->metadata().set(controls::AfPauseState, afPauseState_);
+ }
+ 
+ void SimpleCameraData::processPhaseObservation(double phase)
+@@ -2314,7 +2402,7 @@ int SimplePipelineHandler::exportFrameBuffers(Camera *camera, Stream *stream,
+ 		return data->video_->exportBuffers(count, buffers);
+ }
+ 
+-int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlList *controls)
++int SimplePipelineHandler::start(Camera *camera, const ControlList *controls)
+ {
+ 	SimpleCameraData *data = cameraData(camera);
+ 	V4L2VideoDevice *video = data->video_;
+@@ -2351,6 +2439,7 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 
+ 	video->bufferReady.connect(data, &SimpleCameraData::imageBufferReady);
+ 
++	data->resetFocusControls(controls);
+ 	ret = data->preparePhaseCapture();
+ 	if (ret < 0) {
+ 		LOG(SimplePipeline, Warning) << "Cannot prepare CSI-2 phase capture: " << ret;

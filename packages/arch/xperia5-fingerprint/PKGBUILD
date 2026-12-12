@@ -1,0 +1,104 @@
+pkgbase=xperia5-fingerprint
+pkgname=(libfprint xperia5-fingerprint)
+pkgver=1.94.100
+pkgrel=2.11
+arch=(aarch64)
+options=(!debug)
+url=https://fprint.freedesktop.org/
+license=(LGPL-2.1-or-later BSD-2-Clause BSD-3-Clause-Clear)
+makedepends=(glib2-devel gobject-introspection libgudev libgusb meson openssl pixman pkgconf systemd)
+_qsee_commit=36e06680cf7f690fccbdcd07abc2a64c4bb061d8
+source=("https://gitlab.freedesktop.org/libfprint/libfprint/-/archive/v$pkgver/libfprint-v$pkgver.tar.gz"
+        "qsee-supplicant-$_qsee_commit.tar.gz::https://codeload.github.com/wrobelda/qsee-supplicant/tar.gz/$_qsee_commit"
+        libfprint-tee.patch libfprint-et580.c et580-worker et580_power.py et580_tee.py
+        qsee-rpmb-read-only.c qsee-rpmb-read-only.h qsee-rpmb-read-only-listener.c
+        qsee-supplicant-exact-listener-size.patch test-qsee-rpmb-read-only.c
+        test-qsee-rpmb-listener-io.c start-rpmb-listener xperia5-et580-rpmb.service
+        xperia5-et580-loader.service fprintd-et580.conf 70-xperia5-et580.rules)
+sha256sums=('edc90e02f330a7595ceaf37f2c6ec32ed43541347fe936d3273b0bb2524fd19c'
+            'a94eb2024d3431a7eeba63d2766ea0ad1984b6314e0c8b084ab0bb0cbaf03e08'
+            'b77e86db9935b9a9cddc345c7524f448c54b7f9aae0e1246e3223a8d13d06da4'
+            'dda3bb376c0a24664b3d2a847b09955ea79c1a1bfdcd4a6c93a50ea88294cec1'
+            '72e90e1d2b11d9cc232634b0a395a9857e53478e20fbb441134e49b61bce95fb'
+            '4d807b03760355695ca89eda58682c82ab797eabe4d22b5d890adb8ef5313883'
+            'd11046733b066dcc8faad8e5f567aaa37466c72684697a48d9363929e707768e'
+            '5e38cdb94e6f5cc87f79ea8d19b57f3c41eb489fafc76479a44bf51066e685fc'
+            'bab9691bf24f4f2c90b038339349c9842a2cc9d0361777e01f8a4f92b5332a9e'
+            'cf938d521f48c5ad80a604fedf850863948eda3d06f83af2caf5f086e6c929ff'
+            '6694b30bb4a0b5aa11227f89e27477e330a0e8d44d58caa2cb064efa12c08edb'
+            'bc55cd47532564b7f65423db8613ba3fed2a2090dc320076587906e1f4680e46'
+            'bab2340833c34e345c73002d882266f78c4b5fb0a67df2722948451ca81673a7'
+            '316bcc0d8826d527f9abb3088d813b342c1b1df714101d9677f3f0d56b21cee7'
+            'd40b50a7bdc93d865365bed1d490b2839f96ba8098810cda1cee644cbcb9e3a1'
+            '356fb5ea4ee690fa38959a31316f6de3a69227f25985b673e099ec1f88404461'
+            'b694e1cbc4189060bcde860fba24308ffbb32d54f3eb21e0f756a037c9b56836'
+            '4dd6701db5f64398774a6d197673ed58d011ec25b9a38ffcadac19537278f1f6')
+
+prepare() {
+    cd "$srcdir/libfprint-v$pkgver"
+    patch -p1 -i "$srcdir/libfprint-tee.patch"
+    install -m644 "$srcdir/libfprint-et580.c" libfprint/drivers/egiset580.c
+
+    cd "$srcdir/qsee-supplicant-$_qsee_commit"
+    patch -p1 -i "$srcdir/qsee-supplicant-exact-listener-size.patch"
+}
+
+build() {
+    arch-meson "libfprint-v$pkgver" build -Ddoc=false -Dinstalled-tests=false
+    meson compile -C build -j 14
+
+    cd "$srcdir/qsee-supplicant-$_qsee_commit"
+    make qsee-app-loader
+    cc $CPPFLAGS $CFLAGS $LDFLAGS -D_GNU_SOURCE -DX5_COMBINED_LISTENER -DX5_ET580_SERVICE \
+        -Iinclude -I"$srcdir" -pthread -o rpmb-listener \
+        "$srcdir/qsee-rpmb-read-only-listener.c" "$srcdir/qsee-rpmb-read-only.c" \
+        src/{transport_qseecom,path,services,handle_db,fs,gpfs,notify}.c
+}
+
+check() {
+    cd "$srcdir/qsee-supplicant-$_qsee_commit"
+    make check
+    cc $CPPFLAGS $CFLAGS $LDFLAGS -I"$srcdir" -o test-rpmb \
+        "$srcdir/test-qsee-rpmb-read-only.c" "$srcdir/qsee-rpmb-read-only.c"
+    ./test-rpmb
+    cc $CPPFLAGS $CFLAGS $LDFLAGS -D_GNU_SOURCE -DX5_COMBINED_LISTENER -DX5_ET580_SERVICE \
+        -Iinclude -I"$srcdir" -pthread -Wl,--wrap=ioctl -o test-rpmb-io \
+        "$srcdir/test-qsee-rpmb-listener-io.c" "$srcdir/qsee-rpmb-read-only.c" \
+        src/{transport_qseecom,path,services,handle_db,fs,gpfs,notify}.c
+    ./test-rpmb-io
+    python -m py_compile "$srcdir"/{et580-worker,et580_power.py,et580_tee.py}
+}
+
+package_libfprint() {
+    pkgdesc='Fingerprint reader library with the Xperia 5 Egis ET580 driver'
+    license=(LGPL-2.1-or-later)
+    groups=(fprint)
+    depends=(glib2 glibc libgcc libgudev libgusb openssl pixman)
+    provides=(libfprint-2.so)
+    meson install -C build --destdir "$pkgdir"
+}
+
+package_xperia5-fingerprint() {
+    pkgdesc='Sony Xperia 5 Egis ET580 TEE support for fprintd'
+    url=https://fprint.freedesktop.org/
+    depends=("libfprint=$pkgver-$pkgrel" fprintd glibc python systemd util-linux)
+    local libexec="$pkgdir/usr/lib/xperia5-fingerprint"
+    local units="$pkgdir/usr/lib/systemd/system"
+    local qsee="$srcdir/qsee-supplicant-$_qsee_commit"
+
+    install -Dm755 -t "$libexec" "$srcdir"/{et580-worker,start-rpmb-listener} \
+        "$qsee"/{rpmb-listener,qsee-app-loader}
+    install -Dm644 -t "$libexec" "$srcdir"/{et580_power.py,et580_tee.py}
+    install -Dm644 -t "$units" "$srcdir"/xperia5-et580-{rpmb,loader}.service
+    install -Dm644 "$srcdir/fprintd-et580.conf" "$units/fprintd.service.d/20-xperia5-et580.conf"
+    install -Dm644 "$srcdir/70-xperia5-et580.rules" "$pkgdir/usr/lib/udev/rules.d/70-xperia5-et580.rules"
+    install -d "$pkgdir/usr/lib/firmware"
+    local segment
+    for segment in mdt b0{0..7}; do
+        ln -s "/run/xperia5-firmware/vendor-b/firmware/egista.$segment" \
+            "$pkgdir/usr/lib/firmware/egista.$segment"
+    done
+    install -Dm644 "$qsee/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/qsee-supplicant-LICENSE"
+    install -Dm644 "$qsee/LICENSES/BSD-3-Clause-Clear.txt" \
+        "$pkgdir/usr/share/licenses/$pkgname/BSD-3-Clause-Clear"
+}

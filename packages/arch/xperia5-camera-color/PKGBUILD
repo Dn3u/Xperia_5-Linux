@@ -1,0 +1,22 @@
+pkgname=xperia5-camera-color
+pkgver=2
+pkgrel=4
+pkgdesc='Xperia 5 camera white-balance references and sensor exposure and black-level tuning'
+arch=(any)
+license=('LicenseRef-Sony-local-calibration')
+depends=('libcamera-ipa>=0.7.2-4.23')
+makedepends=(python)
+source=(convert-imx563-reference.py s5k3m3.yaml s5k4h7.yaml)
+sha256sums=('d3c9a012bffeab4e180d6553e3210c8ac61a6fbdd7ad31736de6ead4a459265a'
+            '5ee3ee6e535fe87ba7688c4b07fabab42d4c9acf9714b9eacf3ec5f49a4818bf'
+            '98043dcbc715dfec3356e92817dde70d2c1e0363e5135bc8c67e65bd07e1048a')
+
+build() {
+    local capture="${XPERIA5_ANDROID_CAMERA_METADATA:?Set the path to the local Android Camera2 metadata dump}"
+    python "$srcdir/convert-imx563-reference.py" --awb-only --fast-scene-exposure "$capture" > "$srcdir/imx563.yaml"
+}
+
+package() {
+    install -Dm644 -t "$pkgdir/etc/libcamera/ipa/simple" \
+        "$srcdir/imx563.yaml" "$srcdir/s5k3m3.yaml" "$srcdir/s5k4h7.yaml"
+}

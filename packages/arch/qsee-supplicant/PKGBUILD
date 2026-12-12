@@ -1,0 +1,32 @@
+pkgname=qsee-supplicant
+pkgver=0.1.1
+pkgrel=1
+pkgdesc='Userspace listeners and application loader for Qualcomm QSEECOM TEE'
+arch=(aarch64)
+url='https://github.com/wrobelda/qsee-supplicant'
+license=('BSD-2-Clause' 'BSD-3-Clause-Clear')
+depends=(glibc systemd)
+_commit=36e06680cf7f690fccbdcd07abc2a64c4bb061d8
+source=("$pkgname-$_commit.tar.gz::https://codeload.github.com/wrobelda/qsee-supplicant/tar.gz/$_commit")
+sha256sums=('a94eb2024d3431a7eeba63d2766ea0ad1984b6314e0c8b084ab0bb0cbaf03e08')
+
+build() {
+    cd "$pkgname-$_commit"
+    make
+}
+
+check() {
+    cd "$pkgname-$_commit"
+    make check
+}
+
+package() {
+    cd "$pkgname-$_commit"
+    install -Dm0755 -t "$pkgdir/usr/bin" qsee-supplicant qsee-app-loader
+    install -Dm0644 -t "$pkgdir/usr/lib/systemd/system" packaging/*.service
+    sed -i 's|^ExecStart=/usr/sbin/|ExecStart=/usr/bin/|' "$pkgdir"/usr/lib/systemd/system/*.service
+    install -Dm0644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm0644 LICENSES/BSD-3-Clause-Clear.txt \
+        "$pkgdir/usr/share/licenses/$pkgname/BSD-3-Clause-Clear.txt"
+}

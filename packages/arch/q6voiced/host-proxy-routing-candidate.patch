@@ -1,0 +1,133 @@
+Allow the active call to use an opt-in host PCM while both data streams are running.
+
+--- a/q6voiced.c
++++ b/q6voiced.c
+@@ -10,10 +10,13 @@
+ 	CALL_BUILTIN,
+ 	CALL_HEADPHONES,
+ 	CALL_HEADSET,
++	CALL_HOST_PROXY,
+ };
+ 
+ struct q6voiced {
+ 	char card[64];
++	const char *host_pcm;
++	const char *host_status_dir;
+ 	snd_pcm_t *tx, *rx;
+ 	snd_ctl_t *routing;
+ 	enum call_route route;
+@@ -52,6 +55,7 @@
+ static void q6voiced_open(struct q6voiced *v)
+ {
+ 	const char *start_pcm = getenv("Q6VOICED_START_PCM");
++	const char *device = v->route == CALL_HOST_PROXY ? v->host_pcm : v->card;
+ 	int err;
+ 	if (v->tx)
+ 		return; /* Already active */
+@@ -60,20 +64,20 @@
+ 	 * Opening the PCM devices starts the stream.
+ 	 * This should be replaced by a codec2codec link probably.
+ 	 */
+-	if (snd_pcm_open(&v->tx, v->card, SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK) < 0 ||
++	if (snd_pcm_open(&v->tx, device, SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK) < 0 ||
+ 	    snd_pcm_set_params(v->tx, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 0, 500000) < 0 ||
+ 	    snd_pcm_prepare(v->tx) < 0) {
+ 		perror("Failed to open tx");
+ 		goto error;
+ 	}
+-	if (snd_pcm_open(&v->rx, v->card, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0 ||
++	if (snd_pcm_open(&v->rx, device, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0 ||
+ 	    snd_pcm_set_params(v->rx, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 0, 500000) < 0 ||
+ 	    snd_pcm_prepare(v->rx) < 0) {
+ 		perror("Failed to open rx");
+ 		goto error;
+ 	}
+ 
+-	if (start_pcm && strcmp(start_pcm, "1") == 0) {
++	if (v->route == CALL_HOST_PROXY || (start_pcm && strcmp(start_pcm, "1") == 0)) {
+ 		err = start_hostless_pcm(v->tx);
+ 		if (!err)
+ 			err = start_hostless_pcm(v->rx);
+@@ -149,6 +153,12 @@
+ 	const int choices[] = {!external, external, !headset, headset};
+ 	int result;
+ 
++	if (route == CALL_HOST_PROXY) {
++		/* The separate hostless PCM owns the DSP route, not these mixers. */
++		v->route = route;
++		return 0;
++	}
++
+ 	/* Clear the outgoing DAPM connection before enabling its replacement. */
+ 	for (int setting = 0; setting <= 1; setting++) {
+ 		for (size_t i = 0; i < sizeof(controls) / sizeof(*controls); i++) {
+@@ -165,6 +175,32 @@
+ 	return 0;
+ }
+ 
++static bool pcm_running(const char *dir, const char *endpoint)
++{
++	char filename[256], line[80];
++	int length;
++	FILE *file;
++	bool running;
++
++	length = snprintf(filename, sizeof(filename), "%s/%s/sub0/status", dir, endpoint);
++	if (length < 0 || (size_t)length >= sizeof(filename))
++		return false;
++
++	file = fopen(filename, "r");
++	if (!file)
++		return false;
++	running = fgets(line, sizeof(line), file) && !strcmp(line, "state: RUNNING\n");
++	fclose(file);
++	return running;
++}
++
++static bool host_proxy_ready(const struct q6voiced *v)
++{
++	return v->host_pcm && v->host_status_dir &&
++	       pcm_running(v->host_status_dir, "pcm17c") &&
++	       pcm_running(v->host_status_dir, "pcm17p");
++}
++
+ static int desired_route(struct q6voiced *v)
+ {
+ 	int speaker, headphones, mic;
+@@ -175,6 +211,8 @@
+ 		return speaker;
+ 	if (speaker)
+ 		return CALL_BUILTIN;
++	if (host_proxy_ready(v))
++		return CALL_HOST_PROXY;
+ 
+ 	headphones = alsa_control(v->routing, SND_CTL_ELEM_IFACE_CARD,
+ 				  "USB-C Headphones Jack", false, 0);
+@@ -209,7 +247,8 @@
+ 	if (select_route(v, wanted) >= 0) {
+ 		printf("Voice route selected: %s.\n",
+ 		       wanted == CALL_HEADSET ? "analogue headset" :
+-		       wanted == CALL_HEADPHONES ? "analogue headphones" : "built-in");
++		       wanted == CALL_HEADPHONES ? "analogue headphones" :
++		       wanted == CALL_HOST_PROXY ? "host proxy" : "built-in");
+ 		if (!opened)
+ 			return;
+ 		q6voiced_open(v);
+@@ -218,6 +257,8 @@
+ 	}
+ 
+ 	fprintf(stderr, "Could not switch voice route; restoring previous route.\n");
++	if (previous == CALL_HOST_PROXY && !host_proxy_ready(v))
++		previous = CALL_BUILTIN;
+ 	if (select_route(v, previous) < 0)
+ 		fprintf(stderr, "Could not restore previous voice route.\n");
+ 	if (opened)
+@@ -340,6 +381,8 @@
+ 		return 1;
+ 	}
+ 
++	v.host_pcm = getenv("Q6VOICED_HOST_PROXY_PCM");
++	v.host_status_dir = getenv("Q6VOICED_HOST_PROXY_STATUS_DIR");
+ 	route_card = getenv("Q6VOICED_ANALOG_HEADSET_CARD");
+ 	if (route_card && snd_ctl_open(&v.routing, route_card, 0) < 0)
+ 		fprintf(stderr, "Cannot open ALSA voice routing controls.\n");

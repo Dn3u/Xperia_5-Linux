@@ -1,0 +1,159 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -47,6 +47,7 @@
+ find_package(PkgConfig REQUIRED)
+ pkg_check_modules(GStreamer IMPORTED_TARGET gstreamer-1.0>=${GSTREAMER_MIN_VERSION})
+ pkg_check_modules(GStreamerVideo IMPORTED_TARGET gstreamer-video-1.0)
++pkg_check_modules(GStreamerPbutils REQUIRED IMPORTED_TARGET gstreamer-pbutils-1.0)
+ 
+ include(ECMQMLModules)
+ 
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -20,7 +20,7 @@
+ target_link_libraries(kamoso
+     Qt::Core Qt::Gui Qt::Widgets Qt::Quick
+     KF6::KIOFileWidgets KF6::ConfigGui KF6::I18n KF6::Notifications
+-    PkgConfig::GStreamerVideo PkgConfig::GStreamer
++    PkgConfig::GStreamerVideo PkgConfig::GStreamer PkgConfig::GStreamerPbutils
+ )
+ 
+ install(TARGETS kamoso ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
+diff --git a/src/kamoso.cpp b/src/kamoso.cpp
+--- a/src/kamoso.cpp
++++ b/src/kamoso.cpp
+@@ -91,7 +91,7 @@
+         return;
+ 
+     if (recording) {
+-        m_webcamControl->startRecording(fileNameSuggestion(Settings::saveVideos(), QStringLiteral("video"), QStringLiteral("mkv")));
++        m_webcamControl->startRecording(fileNameSuggestion(Settings::saveVideos(), QStringLiteral("video"), m_webcamControl->recordingExtension()));
+         m_recordingTime.restart();
+         m_recordingTimer.start();
+         auto job = KIO::mkpath(Settings::saveVideos());
+@@ -106,7 +106,6 @@
+         });
+     } else {
+         m_webcamControl->stopRecording();
+-        m_webcamControl->playDevice(DeviceManager::self()->playingDevice());
+         m_recordingTimer.stop();
+     }
+ 
+diff --git a/src/video/webcamcontrol.cpp b/src/video/webcamcontrol.cpp
+--- a/src/video/webcamcontrol.cpp
++++ b/src/video/webcamcontrol.cpp
+@@ -25,6 +25,7 @@
+ #include <gst/gstbus.h>
+ #include <gst/gstmessage.h>
+ #include <gst/gst.h>
++#include <gst/pbutils/encoding-profile.h>
+ 
+ #include <QDir>
+ #include <QDebug>
+@@ -266,16 +267,40 @@
+     wc->setReadyForCapture(is_ready);
+ }
+ 
++static bool configureMp4Recording(GstElement *pipeline)
++{
++    for (const auto *name : {"mp4mux", "openh264enc", "h264parse", "fdkaacenc"}) {
++        const GstPointer<GstElementFactory> factory(gst_element_factory_find(name));
++        if (!factory)
++            return false;
++    }
++
++    g_autoptr(GstCaps) containerCaps = gst_caps_from_string("video/quicktime,variant=iso");
++    g_autoptr(GstCaps) videoCaps = gst_caps_from_string("video/x-h264");
++    g_autoptr(GstCaps) audioCaps = gst_caps_from_string("audio/mpeg,mpegversion=4");
++    g_autoptr(GstEncodingContainerProfile) profile = gst_encoding_container_profile_new(
++        "mp4", "H.264 and AAC in MP4", containerCaps, nullptr);
++    auto *video = GST_ENCODING_PROFILE(gst_encoding_video_profile_new(videoCaps, nullptr, nullptr, 1));
++    auto *audio = GST_ENCODING_PROFILE(gst_encoding_audio_profile_new(audioCaps, nullptr, nullptr, 1));
++    gst_encoding_profile_set_preset_name(video, "openh264enc");
++    gst_encoding_profile_set_preset_name(audio, "fdkaacenc");
++    gst_encoding_container_profile_add_profile(profile, video);
++    gst_encoding_container_profile_add_profile(profile, audio);
++    g_object_set(pipeline, "video-profile", profile, nullptr);
++    return true;
++}
++
++QString WebcamControl::recordingExtension() const
++{
++    return m_recordsMp4 ? QStringLiteral("mp4") : QStringLiteral("ogv");
++}
++
+ bool WebcamControl::playDevice(Device *device)
+ {
+     Q_ASSERT(device);
+ 
+-    //If we already have a pipeline for this device, just set it to picture mode
+-    if (m_pipeline && m_currentDevice == device->objectId()) {
+-        g_object_set(m_pipeline.data(), "mode", 2, nullptr);
+-        g_object_set(m_pipeline.data(), "location", m_tmpVideoPath.toUtf8().constData(), nullptr);
++    if (m_pipeline && m_currentDevice == device->objectId())
+         return true;
+-    }
+ 
+     if (m_pipeline)
+         gst_element_set_state(GST_ELEMENT(m_pipeline.data()), GST_STATE_NULL);
+@@ -323,6 +348,7 @@
+         gst_bus_add_watch (gst_pipeline_get_bus(m_pipeline.data()), &webcamWatch, this);
+         g_object_set(m_pipeline.data(), "camera-source", m_cameraSource.data(), nullptr);
+         g_object_set(m_pipeline.data(), "viewfinder-sink", m_viewfinder.data(), nullptr);
++        m_recordsMp4 = configureMp4Recording(GST_ELEMENT(m_pipeline.data()));
+     }
+ 
+     setVideoSettings();
+@@ -413,16 +439,16 @@
+     }
+ }
+ 
+-static QString temporaryVideoFile()
++static QString temporaryVideoFile(const QString &extension)
+ {
+     QString date = QDateTime::currentDateTime().toString(u"ddmmyyyy_hhmmss");
+-    return QDir::tempPath() + QStringLiteral("/kamoso_%1.mkv").arg(date);
++    return QDir::tempPath() + QStringLiteral("/kamoso_%1.%2").arg(date, extension);
+ }
+ 
+ void WebcamControl::startRecording(const QUrl &destination)
+ {
+     m_videoDestination = destination;
+-    m_tmpVideoPath = destination.isLocalFile() ? destination.toLocalFile() : temporaryVideoFile();
++    m_tmpVideoPath = destination.isLocalFile() ? destination.toLocalFile() : temporaryVideoFile(recordingExtension());
+ 
+     g_object_set(m_pipeline.data(), "mode", 2,
+                                     "location", m_tmpVideoPath.toUtf8().constData(),
+diff --git a/src/video/webcamcontrol.h b/src/video/webcamcontrol.h
+--- a/src/video/webcamcontrol.h
++++ b/src/video/webcamcontrol.h
+@@ -41,6 +41,7 @@
+         QString currentDevice() const { return m_currentDevice; }
+         bool mirrored() const { return m_mirror; }
+         bool readyForCapture() const { return m_readyForCapture; }
++        QString recordingExtension() const;
+ 
+     public Q_SLOTS:
+         bool play();
+@@ -78,6 +79,7 @@
+         bool m_emitTaken = true;
+         bool m_mirror = true;
+         bool m_readyForCapture = true;
++        bool m_recordsMp4 = false;
+ };
+ 
+ #endif // WEBCAMCONTROL_H
+diff --git a/src/qml/Main.qml b/src/qml/Main.qml
+--- a/src/qml/Main.qml
++++ b/src/qml/Main.qml
+@@ -168,7 +168,7 @@
+         // Should probably make it switch modes without having to trigger them, or maybe just show all modes at once?
+         contentItem: ImagesView {
+             implicitWidth: Kirigami.Units.gridUnit * 20
+-            mimeFilter: lastMode.mimes
++            mimeFilter: lastMode === videoMode ? ["video/mp4", "video/ogg", "application/ogg", "video/x-matroska"] : [lastMode.mimes]
+             nameFilter: lastMode.nameFilter
+         }
+     }

@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+rescue_usb_attached() {
+    port=/sys/class/typec/port0
+    [ -d "$port-partner" ] || return 1
+    case "$(cat "$port/data_role" 2>/dev/null)" in
+        *'[device]'*) ;;
+        *) return 1 ;;
+    esac
+    case "$(cat "$port/power_role" 2>/dev/null)" in
+        *'[sink]'*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+rescue_serial() (
+    udc=/sys/class/udc/a600000.usb
+    binding=/sys/kernel/config/usb_gadget/x5/UDC
+    until [ "$(cat "$binding" 2>/dev/null)" = a600000.usb ] ||
+          start_gadget rescue; do
+        sleep 1
+    done
+    until [ -c /dev/ttyGS0 ]; do sleep 1; done
+    say "USB ACM rescue console ready"
+    (
+        sleep 2
+        rescue_usb_attached && [ -w "$udc/soft_connect" ] || exit 0
+        case "$(cat "$udc/state" 2>/dev/null)" in
+            'not attached'|attached|powered|default|addressed)
+                say "Rescue USB: retrying enumeration"
+                if printf 'disconnect\n' >"$udc/soft_connect"; then
+                    sleep 1
+                    printf 'connect\n' >"$udc/soft_connect"
+                fi
+                ;;
+        esac
+    ) &
+    while :; do
+        getty -L -n -l /bin/sh 115200 ttyGS0 vt100
+        sleep 1
+    done
+)
+
+wait_for_rescue_usb() (
+    udc=/sys/class/udc/a600000.usb
+    for second in 1 2 3 4 5; do
+        rescue_usb_attached || return
+        [ "$(cat "$udc/state" 2>/dev/null)" != configured ] || return
+        sleep 1
+    done
+)

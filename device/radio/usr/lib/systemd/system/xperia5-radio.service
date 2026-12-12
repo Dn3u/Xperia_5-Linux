@@ -1,0 +1,26 @@
+[Unit]
+Description=Xperia 5 modem services for Wi-Fi
+ConditionPathExists=/sys/module/rmtfs_mem/parameters/stock_memshare_enable
+ConditionPathExists=/var/lib/xperia5-radio/modem_fs1
+ConditionPathExists=/var/lib/xperia5-radio/modem_fs2
+ConditionPathExists=/var/lib/xperia5-radio/modem_fsg
+RequiresMountsFor=/run/xperia5-firmware/modem /run/xperia5-firmware/vendor-b
+After=local-fs.target NetworkManager.service
+
+[Service]
+Type=notify
+NotifyAccess=all
+RuntimeDirectory=xperia5-radio
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+WorkingDirectory=/run/xperia5-radio
+UMask=0077
+ExecStartPre=/usr/lib/xperia5-radio/runtime.sh prepare
+ExecStart=/usr/lib/xperia5-radio/radio.sh
+ExecStopPost=/usr/lib/xperia5-radio/runtime.sh cleanup
+KillMode=mixed
+TimeoutStartSec=100s
+TimeoutStopSec=45s
+
+[Install]
+WantedBy=multi-user.target

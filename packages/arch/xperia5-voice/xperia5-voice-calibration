@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Inspect Sony Kumano voice calibration and convert the speakerphone tables."""
+
+from argparse import ArgumentParser
+from hashlib import sha256
+from pathlib import Path
+from struct import Struct, unpack_from
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from xml.etree import ElementTree
+
+
+CHUNK = Struct("<8sI")
+STATIC = Struct("<6I")
+DYNAMIC = Struct("<5I")
+REFERENCES = Struct("<II")
+PARAMETER = Struct("<III")
+WORD = Struct("<I")
+TOPOLOGY_V3 = Struct("<4I")
+TOPOLOGY_MODULE_V3 = Struct("<II")
+AVCS_CUSTOM_TOPOLOGIES_V3 = 0x132AC
+DEVICE_VOICE_TOPOLOGY = 0x113AF
+
+# CVD column IDs and wildcard values from the Sony audio calibration ABI.
+# All eight selector fields are u32. Only dynamic tables carry a volume index.
+CVD_UINT32 = 0x1135C
+STATIC_COLUMNS = (
+    (0x11350, 0x1135E), (0x11352, 0), (0x11351, 0),
+    (0x13082, 0x13085), (0x13083, 0x13085),
+    (0x13081, 0x10FC0), (0x13084, 0x1308A),
+)
+VOLUME_COLUMN = (0x11358, 0xFFFFFFFF)
+
+
+def read_chunks(data):
+    if len(data) < 32 or data[:8] != b"QCMSNDDB":
+        raise ValueError("invalid ACDB header")
+    actual = len(data) - 32
+    if unpack_from("<II", data, 24) != (actual, actual):
+        raise ValueError("unsupported ACDB length or compression")
+
+    cursor = 32
+    chunks = {}
+    while cursor < len(data):
+        if len(data) - cursor < CHUNK.size:
+            raise ValueError("truncated chunk header")
+        label, size = CHUNK.unpack_from(data, cursor)
+        label = label.decode("ascii").rstrip()
+        cursor += CHUNK.size
+        if size > len(data) - cursor or label in chunks:
+            raise ValueError(f"invalid or duplicate chunk {label}")
+        chunks[label] = memoryview(data)[cursor:cursor + size]
+        cursor += size
+    return chunks
+
+
+def table(chunks, name, layout):
+    data = chunks[name]
+    if len(data) < 4:
+        raise ValueError(f"short table {name}")
+    rows, = unpack_from("<I", data)
+    if len(data) - 4 != rows * layout.size:
+        raise ValueError(f"unexpected row width in {name}")
+    return list(layout.iter_unpack(data[4:]))
+
+
+def block(chunk, offset, stride):
+    if offset + 4 > len(chunk):
+        raise ValueError("voice calibration offset exceeds chunk")
+    count, = WORD.unpack_from(chunk, offset)
+    end = offset + 4 + count * stride
+    if end > len(chunk):
+        raise ValueError("voice calibration record exceeds chunk")
+    return count, chunk[offset + 4:end]
+
+
+def dynamic_records(chunks, offset, format_offset):
+    count, references = block(chunks["VDYIOFST"], offset, REFERENCES.size)
+    formats, _ = block(chunks["VDYICVD0"], format_offset, 32)
+    if count != formats:
+        raise ValueError("dynamic voice selector count disagrees with offset table")
+    modules = set()
+    for definition, payload in REFERENCES.iter_unpack(references):
+        expected, parameters = block(chunks["VDYICDFT"], definition, PARAMETER.size)
+        actual, offsets = block(chunks["VDYICDOT"], payload, WORD.size)
+        if expected != actual:
+            raise ValueError("dynamic voice parameter count disagrees with data offsets")
+        for (module, _, _), (data_offset,) in zip(PARAMETER.iter_unpack(parameters),
+                                                  WORD.iter_unpack(offsets), strict=True):
+            block(chunks["DATAPOOL"], data_offset, 1)
+            modules.add(module)
+    return count, modules
+
+
+def serialize_table(chunks, prefix, offset, format_offset, selector_size):
+    count, references = block(chunks[prefix + "OFST"], offset, REFERENCES.size)
+    formats, selectors = block(chunks[prefix + "CVD0"], format_offset, selector_size)
+    if count != formats:
+        raise ValueError("voice selector count disagrees with offset table")
+
+    lookup = bytearray(WORD.pack(count))
+    definitions = bytearray()
+    offsets = bytearray()
+    payloads = bytearray()
+    definition_map = {}
+    offset_map = {}
+    payload_map = {}
+    for index, (definition, offset) in enumerate(REFERENCES.iter_unpack(references)):
+        definition_count, parameters = block(chunks[prefix + "CDFT"], definition,
+                                             PARAMETER.size)
+        offset_count, pointers = block(chunks[prefix + "CDOT"], offset, WORD.size)
+        if definition_count != offset_count:
+            raise ValueError("voice parameter count disagrees with data offsets")
+
+        # The CVD container uses section-relative offsets and first-use order.
+        if definition not in definition_map:
+            definition_map[definition] = len(definitions)
+            definitions.extend(WORD.pack(definition_count))
+            for module, instance, parameter in PARAMETER.iter_unpack(parameters):
+                if instance > 0xffff:
+                    raise ValueError("extended voice instance ID is unsupported")
+                definitions.extend(PARAMETER.pack(module, instance, parameter))
+        if offset not in offset_map:
+            offset_map[offset] = len(offsets)
+            offsets.extend(WORD.pack(offset_count))
+            for (pointer,) in WORD.iter_unpack(pointers):
+                if pointer not in payload_map:
+                    payload_map[pointer] = len(payloads)
+                    size, payload = block(chunks["DATAPOOL"], pointer, 1)
+                    padding = -size % 4
+                    payloads.extend(WORD.pack(size + padding))
+                    payloads.extend(payload)
+                    payloads.extend(bytes(padding))
+                offsets.extend(WORD.pack(payload_map[pointer]))
+
+        start = index * selector_size
+        lookup.extend(selectors[start:start + selector_size])
+        lookup.extend(REFERENCES.pack(definition_map[definition], offset_map[offset]))
+
+    sections = (lookup, definitions, offsets, payloads)
+    return REFERENCES.pack(1, 1) + b"".join(WORD.pack(len(section)) + section
+                                             for section in sections)
+
+
+def read_speaker(etc):
+    return read_chunks((etc / "acdbdata/Sony_kumano_Speaker_cal.acdb").read_bytes())
+
+
+def speaker_table(chunks, kind):
+    if kind == "static":
+        prefix, layout, key, selector_size = "VSTI", STATIC, (11, 150, 48000, 48000), 28
+    else:
+        prefix, layout, key, selector_size = "VDYI", DYNAMIC, (11, 150, 0), 32
+    rows = [row for row in table(chunks, prefix + "LUT0", layout) if row[:-2] == key]
+    if len(rows) != 1:
+        raise ValueError(f"expected one {kind} speakerphone row for {key}")
+    offset, format_offset = rows[0][-2:]
+    return serialize_table(chunks, prefix, offset, format_offset, selector_size)
+
+
+def column_info(kind):
+    columns = STATIC_COLUMNS
+    if kind == "dynamic":
+        columns = columns[:3] + (VOLUME_COLUMN,) + columns[3:]
+    return WORD.pack(len(columns)) + b"".join(
+        PARAMETER.pack(column, CVD_UINT32, wildcard) for column, wildcard in columns
+    )
+
+
+def property_data(chunks, key, device=None):
+    if device is None:
+        rows = table(chunks, "GPROPLUT", REFERENCES)
+        offsets = [offset for prop, offset in rows if prop == key]
+    else:
+        rows = table(chunks, "DPROPLUT", PARAMETER)
+        offsets = [offset for owner, prop, offset in rows if (owner, prop) == (device, key)]
+    if len(offsets) != 1:
+        raise ValueError(f"expected one ACDB property {key:#x} for {device}")
+    _, data = block(chunks["DATAPOOL"], offsets[0], 1)
+    return data
+
+
+def select_topology_v3(data, wanted):
+    if len(data) < WORD.size:
+        raise ValueError("short AVCS topology table")
+    count, = WORD.unpack_from(data)
+    cursor = WORD.size
+    matches = []
+    for _ in range(count):
+        if cursor + TOPOLOGY_V3.size > len(data):
+            raise ValueError("short AVCS topology definition")
+        version, topology, _, modules = TOPOLOGY_V3.unpack_from(data, cursor)
+        end = cursor + TOPOLOGY_V3.size + modules * TOPOLOGY_MODULE_V3.size
+        if version != 2 or end > len(data):
+            raise ValueError("unsupported or truncated AVCS topology definition")
+        if topology == wanted:
+            matches.append(data[cursor:end])
+        cursor = end
+    if cursor != len(data) or len(matches) != 1:
+        raise ValueError(f"invalid AVCS table or non-unique topology {wanted:#x}")
+    return WORD.pack(1) + bytes(matches[0])
+
+
+def speaker_rx_topology(etc, speaker):
+    global_data = read_chunks((etc / "acdbdata/Sony_kumano_Global_cal.acdb").read_bytes())
+    topology, = WORD.unpack(property_data(speaker, DEVICE_VOICE_TOPOLOGY, device=150))
+    data = property_data(global_data, AVCS_CUSTOM_TOPOLOGIES_V3)
+    return select_topology_v3(data, topology)
+
+
+def stage_speaker_firmware(etc):
+    vendor = Path("/run/xperia5-firmware/vendor-b")
+    firmware = Path("/run/xperia5-radio/fw")
+    firmware_path = Path("/sys/module/firmware_class/parameters/path")
+    options = subprocess.check_output(
+        ["findmnt", "-nr", "--mountpoint", vendor, "-o", "VFS-OPTIONS"], text=True
+    ).strip().split(",")
+    if etc != vendor / "etc" or "ro" not in options:
+        raise ValueError("read-only Sony vendor_b firmware mount is required")
+    if firmware_path.read_text().strip() != str(firmware):
+        raise ValueError("Xperia radio firmware search path is unavailable")
+    relative = "qcom/sm8150/sony/bahamut"
+    target = (firmware / relative).resolve()
+    anchor = next(path for path in (target, *target.parents) if path.is_dir())
+    if target not in (firmware / relative, Path("/run/xperia5-firmware/linux") / relative) or subprocess.check_output(
+        ["findmnt", "-nr", "--target", anchor, "-o", "FSTYPE"], text=True
+    ).strip() != "tmpfs":
+        raise ValueError("Xperia firmware staging directory must be in RAM")
+
+    speaker = read_speaker(etc)
+    topology = speaker_rx_topology(etc, speaker)
+    if len(topology) > 256 or WORD.unpack_from(topology, 8)[0] != 0x10010F8B:
+        raise ValueError("unsupported Sony speakerphone RX topology")
+    files = {"rx-topology.bin": topology}
+    for kind in ("static", "dynamic"):
+        files[f"{kind}.bin"] = speaker_table(speaker, kind)
+        files[f"{kind}.col"] = column_info(kind)
+
+    target.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".voice-", dir=target) as temporary:
+        for name, data in files.items():
+            path = Path(temporary) / name
+            path.write_bytes(data)
+            path.chmod(0o600)
+        for name in files:
+            (Path(temporary) / name).replace(target / f"voice-speaker-{name}")
+    print("Staged Sony speakerphone calibration from read-only vendor_b")
+
+
+def inspect(file, names):
+    data = file.read_bytes()
+    chunks = read_chunks(data)
+    static = table(chunks, "VSTILUT0", STATIC)
+    dynamic = table(chunks, "VDYILUT0", DYNAMIC)
+    static_pairs = {(tx, rx) for tx, rx, *_ in static}
+    dynamic_pairs = {(tx, rx) for tx, rx, *_ in dynamic}
+    if static_pairs != dynamic_pairs:
+        raise ValueError("static and dynamic voice routes disagree")
+
+    # Sony's tables name subgroups by byte offsets into the offset-table chunk.
+    for row in static:
+        offset = row[4]
+        if offset % 4 or offset + 4 > len(chunks["VSTIOFST"]):
+            raise ValueError("invalid static voice subtable offset")
+    print(f"{file.name} bytes={len(data)} sha256={sha256(data).hexdigest()}")
+    for tx, rx, _, offset, format_offset in sorted(dynamic):
+        count, modules = dynamic_records(chunks, offset, format_offset)
+        rates = sorted({(row[2], row[3]) for row in static if row[:2] == (tx, rx)})
+        has_48k = "yes" if (48000, 48000) in rates else "no"
+        module_list = ",".join(f"{module:#x}" for module in sorted(modules))
+        print(f"  tx={tx} rx={rx} static-rate-pairs={len(rates)} 48k/48k={has_48k} "
+              f"dynamic-selectors={count} modules={module_list}")
+        for device in (tx, rx):
+            for name in sorted(names.get(device, ())):
+                print(f"    platform-map {device} {name}")
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("etc", type=Path, help="etc directory of the Sony vendor partition")
+    export = parser.add_mutually_exclusive_group()
+    export.add_argument("--speaker-table", choices=("static", "dynamic"),
+                        help="write a CVD 1.1 speakerphone table to stdout")
+    export.add_argument("--speaker-rx-topology", action="store_true",
+                        help="write the speakerphone's AVCS RX topology to stdout")
+    export.add_argument("--stage-speaker-firmware", action="store_true",
+                        help="stage the speakerphone firmware under the Xperia radio runtime")
+    parser.add_argument("--columns", action="store_true",
+                        help="write the selected table's CVD column metadata instead")
+    args = parser.parse_args()
+    if args.columns and not args.speaker_table:
+        parser.error("--columns requires --speaker-table")
+    if args.stage_speaker_firmware:
+        try:
+            stage_speaker_firmware(args.etc)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            parser.exit(1, f"Unable to stage Sony speakerphone calibration: {error}\n")
+        return
+    if args.speaker_rx_topology:
+        sys.stdout.buffer.write(speaker_rx_topology(args.etc, read_speaker(args.etc)))
+        return
+    if args.speaker_table:
+        if args.columns:
+            output = column_info(args.speaker_table)
+        else:
+            output = speaker_table(read_speaker(args.etc), args.speaker_table)
+        sys.stdout.buffer.write(output)
+        return
+    platform = ElementTree.parse(args.etc / "audio_platform_info.xml")
+    names = {}
+    for node in platform.findall("./acdb_ids/device"):
+        device = int(node.attrib["acdb_id"], 0)
+        names.setdefault(device, set()).add(node.attrib["name"])
+    for route in ("Handset", "Speaker"):
+        inspect(args.etc / "acdbdata" / f"Sony_kumano_{route}_cal.acdb", names)
+
+
+if __name__ == "__main__":
+    main()

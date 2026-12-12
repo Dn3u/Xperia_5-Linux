@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: CC0-1.0
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+      # Both Xperia 5 S5K3M3 modules measure 64 in RAW10, or 4096 in 16 bits.
+      blackLevel: 4096
+  - Awb:
+  - Adjust:
+  - Agc:
+      fastSceneRecovery: true
+...

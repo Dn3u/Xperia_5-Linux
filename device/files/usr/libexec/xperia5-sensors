@@ -1,0 +1,101 @@
+#!/bin/bash
+set -euo pipefail
+
+assets=${X5_SENSOR_ASSETS:?}
+work=${RUNTIME_DIRECTORY:?}
+test "$(findmnt -T "$work" -no FSTYPE)" = tmpfs
+slpi=
+for candidate in /sys/class/remoteproc/remoteproc*; do
+    if [ "$(cat "$candidate/name")" = slpi ]; then
+        slpi=$candidate
+        break
+    fi
+done
+test -n "$slpi"
+firmware=sony/sov41/slpi.mdt
+test "$(cat "$slpi/firmware")" = "$firmware"
+test "$(cat "$slpi/state")" = offline
+test "$(basename "$(readlink -f "$slpi/device")")" = 2400000.remoteproc
+
+stock_firmware=/run/xperia5-firmware/modem/image/slpi.mdt
+kernel_firmware_dir=$(cat /sys/module/firmware_class/parameters/path)
+if [[ ! -r "$stock_firmware" || ! "$kernel_firmware_dir/$firmware" -ef "$stock_firmware" ]]; then
+    printf 'SLPI firmware mapping from modem_b is unavailable: %s\n' "$kernel_firmware_dir/$firmware" >&2
+    exit 1
+fi
+
+old_recovery=$(cat "$slpi/recovery")
+recovery_changed=0
+started=0
+rpc_pid=
+cleanup() {
+    result=$?
+    trap - EXIT
+    if [ -n "$rpc_pid" ]; then
+        kill "$rpc_pid" 2>/dev/null || true
+        wait "$rpc_pid" 2>/dev/null || true
+    fi
+    if [ "$started" = 1 ] && [ "$(cat "$slpi/state")" != offline ]; then
+        echo stop >"$slpi/state" || result=1
+    fi
+    if [ "$recovery_changed" = 1 ]; then printf '%s\n' "$old_recovery" >"$slpi/recovery" || result=1; fi
+    printf 'SLPI final state: '; cat "$slpi/state"
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 0' TERM INT
+
+mkdir "$work/rpc"
+tar --no-same-owner -xzmf "$assets/sensor-rpc.tar.gz" -C "$work/rpc"
+for key in soc_id revision; do cat "/sys/devices/soc0/$key" >"$work/rpc/socinfo/$key"; done
+socinfo=/sys/kernel/debug/qcom_socinfo
+test "$(cat "$socinfo/hardware_platform")" = 8
+test "$(cat "$socinfo/hardware_platform_subtype")" = 0
+printf '%s\n' MTP >"$work/rpc/socinfo/hw_platform"
+printf '%s\n' Unknown >"$work/rpc/socinfo/platform_subtype"
+cat "$socinfo/hardware_platform_subtype" >"$work/rpc/socinfo/platform_subtype_id"
+cat "$socinfo/platform_version" >"$work/rpc/socinfo/platform_version"
+
+echo disabled >"$slpi/recovery"
+recovery_changed=1
+started=1
+echo start >"$slpi/state"
+test "$(cat "$slpi/state")" = running
+# FastRPC appears before the stock firmware has finished starting sensorspd.
+sleep 4
+for attempt in {1..30}; do
+    if [ -c /dev/fastrpc-sdsp ]; then break; fi
+    sleep .1
+done
+test -c /dev/fastrpc-sdsp
+
+unshare --mount --propagation private bash -ec '
+    root=$1
+    mount --bind /dev/fastrpc-sdsp "$root/dev/fastrpc-sdsp"
+    exec "$root/enter-rpc-root" "$root"
+' bash "$work/rpc" >"$work/hexagonrpc.log" 2>&1 &
+rpc_pid=$!
+
+for attempt in {1..12}; do
+    if ! kill -0 "$rpc_pid" 2>/dev/null; then
+        tail -20 "$work/hexagonrpc.log"
+        exit 1
+    fi
+    if "$assets/qrtr-all" | awk '
+        $1 == "service=0x190" && $2 == "instance=0x1" {
+            sub(/^node=/, "", $3); sub(/^port=/, "", $4); print $3, $4; found++
+        }
+        END { if (found != 1) exit 1 }
+    ' >"$work/address" && read -r node port <"$work/address" &&
+        perl "$assets/ssc-probe.pl" "$node" "$port" accel lookup >"$work/ready.log" 2>&1 &&
+        grep -Eq '^accel SUID count=[1-9][0-9]*$' "$work/ready.log"; then
+        cat "$work/ready.log"
+        systemd-notify --ready --status='SLPI sensor registry ready'
+        wait "$rpc_pid" || true
+        tail -20 "$work/hexagonrpc.log"
+        exit 1
+    fi
+    sleep .3
+done
+tail -20 "$work/hexagonrpc.log"
+exit 1

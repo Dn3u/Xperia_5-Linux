@@ -1,0 +1,14 @@
+[Unit]
+Description=Initialize Xperia 5 Bluetooth after its UFS firmware is available
+RequiresMountsFor=/run/xperia5-firmware/bluetooth
+Before=bluetooth.service
+ConditionPathExists=/sys/bus/serial/drivers/hci_uart_qca/bind
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/xperia5/bluetooth-ufs
+RemainAfterExit=yes
+TimeoutStartSec=25s
+
+[Install]
+WantedBy=bluetooth.service

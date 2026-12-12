@@ -1,0 +1,122 @@
+diff --git a/vendor/CMakeLists.adbd-daemon.txt b/vendor/CMakeLists.adbd-daemon.txt
+index c9bb689..73f6c18 100644
+--- a/vendor/CMakeLists.adbd-daemon.txt
++++ b/vendor/CMakeLists.adbd-daemon.txt
+@@ -80,7 +80,8 @@ set(adbd_SOURCES
+ 	adb/daemon/services.cpp
+ 	adb/daemon/shell_service.cpp
+ 	adb/daemon/transport_socket_server.cpp
+-	linux-adbd/stubs.cpp)
++	linux-adbd/stubs.cpp
++	core/libcrypto_utils/android_pubkey.cpp)
+ 
+ if(ANDROID_TOOLS_ADBD_USB)
+ 	list(APPEND adbd_SOURCES
+@@ -128,6 +129,7 @@ target_include_directories(adbd PRIVATE
+ 	${CMAKE_CURRENT_BINARY_DIR}
+ 	${CMAKE_CURRENT_SOURCE_DIR}
+ 	adb
++	core/libcrypto_utils/include
+ 	adb/libs/libadbd_fs/include
+ 	core/include
+ 	core/libcutils/include
+@@ -136,6 +138,7 @@ target_include_directories(adbd PRIVATE
+ 	linux-adbd/include
+ 	logging/liblog/include)
+ target_link_libraries(adbd PRIVATE
++	${X5_ADBD_LIBCRYPTO}
+ 	libcutils
+ 	libbase
+ 	liblog
+diff --git a/vendor/linux-adbd/stubs.cpp b/vendor/linux-adbd/stubs.cpp
+index db47457..a806e9b 100644
+--- a/vendor/linux-adbd/stubs.cpp
++++ b/vendor/linux-adbd/stubs.cpp
+@@ -1,13 +1,24 @@
+ #include "adb.h"
+ #include "adb_auth.h"
+ #include "adb_unique_fd.h"
++#include "transport.h"
++
++#include <array>
++#include <fstream>
++#include <memory>
++#include <resolv.h>
++#include <openssl/objects.h>
++#include <openssl/rand.h>
++#include <openssl/rsa.h>
++#include <openssl/sha.h>
++#include <crypto_utils/android_pubkey.h>
+ #include "daemon/jdwp_service.h"
+ #include "daemon/tradeinmode.h"
+ 
+ #include <adbd_fs.h>
+ #include <diagnose_usb.h>
+ 
+-bool auth_required = false;
++bool auth_required = true;
+ bool socket_access_allowed = true;
+ 
+ void adbd_auth_init() {}
+@@ -18,16 +29,54 @@ void adbd_auth_verified(atransport* transport) {
+     send_connect(transport);
+ }
+ 
+-bool adbd_auth_verify(const char*, size_t, const std::string&, std::string*) {
+-    return true;
+-}
+-
+-void adbd_auth_confirm_key(atransport* transport) {
+-    adbd_auth_verified(transport);
++// Use AOSP's Android RSA key decoder and ADB challenge signature format.
++bool adbd_auth_verify(const char* token, size_t size, const std::string& signature,
++                      std::string* auth_key) {
++    auth_key->clear();
++    if (size != SHA_DIGEST_LENGTH || signature.size() != ANDROID_PUBKEY_MODULUS_SIZE)
++        return false;
++
++    std::ifstream keys("/etc/xperia5/adbd/adb_keys");
++    std::string line;
++    while (std::getline(keys, line)) {
++        auto first = line.find_first_not_of(" \t");
++        if (first == std::string::npos || line[first] == '#')
++            continue;
++        auto end = line.find_first_of(" \t\r", first);
++        auto encoded = line.substr(first, end - first);
++        alignas(uint32_t) std::array<uint8_t, ANDROID_PUBKEY_ENCODED_SIZE + 1> decoded{};
++        if (b64_pton(encoded.c_str(), decoded.data(), decoded.size()) != ANDROID_PUBKEY_ENCODED_SIZE)
++            continue;
++        RSA* raw = nullptr;
++        if (!android_pubkey_decode(decoded.data(), ANDROID_PUBKEY_ENCODED_SIZE, &raw))
++            continue;
++        std::unique_ptr<RSA, decltype(&RSA_free)> key(raw, RSA_free);
++        if (RSA_verify(NID_sha1, reinterpret_cast<const uint8_t*>(token), size,
++                       reinterpret_cast<const uint8_t*>(signature.data()), signature.size(),
++                       key.get()) == 1) {
++            *auth_key = line;
++            return true;
++        }
++    }
++    return false;
+ }
+ 
++// A host's unsolicited public key never grants access.
++void adbd_auth_confirm_key(atransport*) {}
+ void adbd_notify_framework_connected_key(atransport*) {}
+-void send_auth_request(atransport*) {}
++
++void send_auth_request(atransport* transport) {
++    if (RAND_bytes(reinterpret_cast<unsigned char*>(transport->token), sizeof(transport->token)) != 1)
++        return;
++
++    transport->SetConnectionState(kCsAuthorizing);
++    auto* packet = get_apacket();
++    packet->msg.command = A_AUTH;
++    packet->msg.arg0 = ADB_AUTH_TOKEN;
++    packet->msg.data_length = sizeof(transport->token);
++    packet->payload.assign(transport->token, transport->token + sizeof(transport->token));
++    send_packet(packet, transport);
++}
+ int init_jdwp() {
+     return 0;
+ }

@@ -1,0 +1,1461 @@
+diff --git a/adb.cpp b/adb.cpp
+index ae57b00..553f5c6 100644
+--- a/adb.cpp
++++ b/adb.cpp
+@@ -433,7 +433,7 @@ static void handle_new_connection(atransport* t, apacket* p) {
+ }
+ 
+ void handle_packet(apacket* p, atransport* t) {
+-    VLOG(PACKETS) << std::format("packet <-- {}{}{}{}", ((char*)(&(p->msg.command)))[0],
++    VLOG(PACKETS) << fmt::format("packet <-- {}{}{}{}", ((char*)(&(p->msg.command)))[0],
+                                  ((char*)(&(p->msg.command)))[1], ((char*)(&(p->msg.command)))[2],
+                                  ((char*)(&(p->msg.command)))[3]);
+ 
+@@ -449,8 +449,12 @@ void handle_packet(apacket* p, atransport* t) {
+ #if ADB_HOST
+         send_tls_request(t);
+         adb_auth_tls_handshake(t);
++#else
++#if ADB_LINUX_TCP_ONLY
++        kick_transport(t);
+ #else
+         adbd_auth_tls_handshake(t);
++#endif
+ #endif
+         break;
+ 
+@@ -469,6 +473,7 @@ void handle_packet(apacket* p, atransport* t) {
+                 break;
+ #else
+             case ADB_AUTH_SIGNATURE: {
++                if (t->GetConnectionState() != kCsAuthorizing) break;
+                 // TODO: Switch to string_view.
+                 std::string signature(p->payload.begin(), p->payload.end());
+                 std::string auth_key;
+@@ -1253,21 +1258,6 @@ void adb_set_reject_kill_server(bool value) {
+ }
+ 
+ static bool handle_mdns_request(std::string_view service, int reply_fd) {
+-    if (!android::base::ConsumePrefix(&service, "mdns:")) {
+-        return false;
+-    }
+-
+-    if (service == "check") {
+-        std::string check = mdns_check();
+-        SendOkay(reply_fd, check);
+-        return true;
+-    }
+-    if (service == "services") {
+-        std::string services_list = mdns_list_discovered_services();
+-        SendOkay(reply_fd, services_list);
+-        return true;
+-    }
+-
+     return false;
+ }
+ 
+diff --git a/adb_auth.h b/adb_auth.h
+index a6222d5..4419b1c 100644
+--- a/adb_auth.h
++++ b/adb_auth.h
+@@ -22,8 +22,12 @@
+ #include <deque>
+ #include <memory>
+ 
++#if ADB_LINUX_TCP_ONLY
++typedef struct rsa_st RSA;
++#else
+ #include <openssl/rsa.h>
+ #include <openssl/stack.h>
++#endif
+ 
+ /* AUTH packets first argument */
+ /* Request */
+@@ -66,9 +70,11 @@ void adbd_notify_framework_connected_key(atransport* t);
+ 
+ void send_auth_request(atransport *t);
+ 
++#if !ADB_LINUX_TCP_ONLY
+ void adbd_auth_tls_handshake(atransport* t);
+ int adbd_tls_verify_cert(X509_STORE_CTX* ctx, std::string* auth_key);
+ bssl::UniquePtr<STACK_OF(X509_NAME)> adbd_tls_client_ca_list();
++#endif
+ 
+ #endif // ADB_HOST
+ 
+diff --git a/adb_mdns.h b/adb_mdns.h
+index 8256114..6af6066 100644
+--- a/adb_mdns.h
++++ b/adb_mdns.h
+@@ -21,6 +21,12 @@
+ #include <string>
+ #include <string_view>
+ 
++// Clang-only nullability specifiers
++#ifndef __clang__
++#define _Nonnull
++#define _Nullable
++#endif
++
+ // The rules for Service Names [RFC6335] state that they may be no more
+ // than fifteen characters long (not counting the mandatory underscore),
+ // consisting of only letters, digits, and hyphens, must begin and end
+diff --git a/adb_utils.cpp b/adb_utils.cpp
+index 7f65ed8..adf97c3 100644
+--- a/adb_utils.cpp
++++ b/adb_utils.cpp
+@@ -294,7 +294,7 @@ std::string adb_get_homedir_path() {
+     struct passwd* result;
+     int pwent_max = sysconf(_SC_GETPW_R_SIZE_MAX);
+     if (pwent_max == -1) {
+-        pwent_max = 16384;
++        pwent_max = 1024;
+     }
+     std::vector<char> buf(pwent_max);
+     int rc = getpwuid_r(getuid(), &pwent, buf.data(), buf.size(), &result);
+diff --git a/client/adb_install.cpp b/client/adb_install.cpp
+index 2064b31..ab2871c 100644
+--- a/client/adb_install.cpp
++++ b/client/adb_install.cpp
+@@ -181,6 +181,7 @@ static int install_app_streamed(int argc, const char** argv, bool use_fastdeploy
+     }
+ 
+     if (use_fastdeploy) {
++#if defined(ENABLE_FASTDEPLOY)
+         auto metadata = extract_metadata(file);
+         if (metadata.has_value()) {
+             // pass all but 1st (command) and last (apk path) parameters through to pm for
+@@ -189,6 +190,9 @@ static int install_app_streamed(int argc, const char** argv, bool use_fastdeploy
+             auto patchFd = install_patch(pm_args.size(), pm_args.data());
+             return stream_patch(file, std::move(metadata.value()), std::move(patchFd));
+         }
++#else
++        error_exit("fastdeploy is disabled");
++#endif
+     }
+ 
+     struct stat sb;
+@@ -271,6 +275,7 @@ static int install_app_legacy(int argc, const char** argv, bool use_fastdeploy)
+     argv[last_apk] = apk_dest.c_str(); /* destination name, not source location */
+ 
+     if (use_fastdeploy) {
++#if defined(ENABLE_FASTDEPLOY)
+         auto metadata = extract_metadata(apk_file[0]);
+         if (metadata.has_value()) {
+             auto patchFd = apply_patch_on_device(apk_dest.c_str());
+@@ -281,6 +286,9 @@ static int install_app_legacy(int argc, const char** argv, bool use_fastdeploy)
+ 
+             return status;
+         }
++#else
++        error_exit("fastdeploy is disabled");
++#endif
+     }
+ 
+     if (do_sync_push(apk_file, apk_dest.c_str(), false, CompressionType::Any, false, false)) {
+@@ -492,6 +500,7 @@ int install_app(int argc, const char** argv) {
+         error_exit("Attempting to use streaming install on unsupported device");
+     }
+ 
++#if defined(ENABLE_FASTDEPLOY)
+     if (use_fastdeploy && get_device_api_level() < kFastDeployMinApi) {
+         fprintf(stderr,
+                 "Fast Deploy is only compatible with devices of API version %d or higher, "
+@@ -500,6 +509,7 @@ int install_app(int argc, const char** argv) {
+         use_fastdeploy = false;
+     }
+     fastdeploy_set_agent_update_strategy(agent_update_strategy);
++#endif
+ 
+     if (passthrough_argv.size() < 2) {
+         error_exit("install requires an apk argument");
+diff --git a/client/adb_wifi.cpp b/client/adb_wifi.cpp
+index 0f4231f..33762f3 100644
+--- a/client/adb_wifi.cpp
++++ b/client/adb_wifi.cpp
+@@ -177,9 +177,7 @@ bool KnownWifiHostsFile::IsKnownHost(const std::string& host) {
+ 
+ void adb_wifi_pair_device(const std::string& host, const std::string& password,
+                           std::string& response) {
+-    auto mdns_info = mdns_get_pairing_service_info(host);
+-
+-    if (!mdns_info.has_value()) {
++    if (true) {
+         // Check the address for a valid address and port.
+         std::string parsed_host;
+         std::string err;
+@@ -223,9 +221,7 @@ void adb_wifi_pair_device(const std::string& host, const std::string& password,
+ 
+     PairingResultWaiter waiter;
+     std::unique_lock<std::mutex> lock(waiter.mutex_);
+-    if (!client->Start(mdns_info.has_value() ? std::format("{}:{}", mdns_info->v4_address_string(),
+-                                                           mdns_info->port)
+-                                             : host,
++    if (!client->Start(host,
+                        waiter.OnResult, &waiter)) {
+         response = "Failed: Unable to start pairing client.";
+         return;
+@@ -249,5 +245,4 @@ void adb_wifi_pair_device(const std::string& host, const std::string& password,
+     known_wifi_hosts_file.AddKnownHost(device_guid);
+ 
+     // Try to auto-connect.
+-    adb_secure_connect_by_service_name(device_guid);
+ }
+diff --git a/client/discovered_services.cpp b/client/discovered_services.cpp
+index a5fd0d5..7e7ceb0 100644
+--- a/client/discovered_services.cpp
++++ b/client/discovered_services.cpp
+@@ -64,7 +64,7 @@ namespace mdns {
+ DiscoveredServices discovered_services [[clang::no_destroy]];
+ 
+ static std::string fq_name(const ServiceInfo& si) {
+-    return std::format("{}.{}", si.instance, si.service);
++    return fmt::format("{}.{}", si.instance, si.service);
+ }
+ 
+ void DiscoveredServices::ServiceCreated(const ServiceInfo& service_info) {
+@@ -124,7 +124,7 @@ void DiscoveredServices::ServiceDeleted(const ServiceInfo& service_info) {
+ std::optional<ServiceInfo> DiscoveredServices::FindInstance(const std::string& service,
+                                                             const std::string& instance) {
+     std::lock_guard lock(services_mutex_);
+-    std::string fully_qualified_name = std::format("{}.{}", instance, service);
++    std::string fully_qualified_name = fmt::format("{}.{}", instance, service);
+     if (!services_.contains(fully_qualified_name)) {
+         return {};
+     }
+diff --git a/client/discovered_services.h b/client/discovered_services.h
+index be8bffa..36731b9 100644
+--- a/client/discovered_services.h
++++ b/client/discovered_services.h
+@@ -17,10 +17,10 @@
+ #pragma once
+ 
+ #include <android-base/thread_annotations.h>
++#include <fmt/format.h>
+ 
+ #include <cstdint>
+ #include <cstring>
+-#include <format>
+ #include <functional>
+ #include <iostream>
+ #include <memory>
+@@ -49,7 +49,7 @@ struct IPv6Address {
+ 
+         for (size_t i = 0; i < 16; i += 2) {
+             uint16_t word = (static_cast<uint16_t>(bytes[i]) << 8) | bytes[i + 1];
+-            result += std::format("{:x}", word);
++            result += fmt::format("{:x}", word);
+ 
+             if (i < 14) {
+                 result += ":";
+@@ -102,7 +102,7 @@ struct ServiceInfo {
+         if (!v4_address.has_value()) {
+             return "";
+         }
+-        return std::format("{}.{}.{}.{}", v4_address->bytes[0], v4_address->bytes[1],
++        return fmt::format("{}.{}.{}.{}", v4_address->bytes[0], v4_address->bytes[1],
+                            v4_address->bytes[2], v4_address->bytes[3]);
+     }
+ 
+diff --git a/client/fastdeploy.h b/client/fastdeploy.h
+index 830aeb2..25f3f9e 100644
+--- a/client/fastdeploy.h
++++ b/client/fastdeploy.h
+@@ -16,12 +16,14 @@
+ 
+ #pragma once
+ 
++#if defined(ENABLE_FASTDEPLOY)
+ #include "adb_unique_fd.h"
+ 
+ #include "fastdeploy/proto/ApkEntry.pb.h"
+ 
+ #include <optional>
+ #include <string>
++#endif
+ 
+ enum FastDeploy_AgentUpdateStrategy {
+     FastDeploy_AgentUpdateAlways,
+@@ -29,6 +31,7 @@ enum FastDeploy_AgentUpdateStrategy {
+     FastDeploy_AgentUpdateDifferentVersion
+ };
+ 
++#if defined(ENABLE_FASTDEPLOY)
+ void fastdeploy_set_agent_update_strategy(FastDeploy_AgentUpdateStrategy agent_update_strategy);
+ int get_device_api_level();
+ 
+@@ -37,3 +40,4 @@ unique_fd install_patch(int argc, const char** argv);
+ unique_fd apply_patch_on_device(const char* output_path);
+ int stream_patch(const char* apk_path, com::android::fastdeploy::APKMetaData metadata,
+                  unique_fd patch_fd);
++#endif
+diff --git a/client/incremental.cpp b/client/incremental.cpp
+index 2a48fcc..e93132c 100644
+--- a/client/incremental.cpp
++++ b/client/incremental.cpp
+@@ -18,7 +18,6 @@
+ 
+ #include <cstdio>
+ #include <cstring>
+-#include <format>
+ #include <memory>
+ #include <mutex>
+ #include <optional>
+@@ -33,6 +32,7 @@
+ #include <android-base/file.h>
+ #include <android-base/logging.h>
+ #include <android-base/scopeguard.h>
++#include <fmt/format.h>
+ #include <openssl/base64.h>
+ 
+ #include "adb_install.h"
+@@ -84,7 +84,7 @@ class ISSignedDatabaseEntry : public ISDatabaseEntry {
+     bool is_v4_signed() const override { return true; };
+ 
+     std::string serialize() const override {
+-        return std::format("{}:{}:{}:{}:{}", filename_, size_, file_id_, signature_,
++        return fmt::format("{}:{}:{}:{}:{}", filename_, size_, file_id_, signature_,
+                            kProtocolVersion);
+     }
+ 
+@@ -106,7 +106,7 @@ class ISUnsignedDatabaseEntry : public ISDatabaseEntry {
+     bool is_v4_signed() const override { return false; };
+ 
+     std::string serialize() const override {
+-        return std::format("{}:{}:{}", filename_, size_, file_id_);
++        return fmt::format("{}:{}:{}", filename_, size_, file_id_);
+     }
+ 
+     borrowed_fd fd() const { return fd_; }
+@@ -129,7 +129,7 @@ static std::optional<std::pair<std::vector<char>, int32_t>> read_signature(
+         if (errno == ENOENT) {
+             return std::make_pair(std::vector<char>{}, 0);
+         }
+-        *error = std::format("Failed to open signature file '{}': {}", signature_file,
++        *error = fmt::format("Failed to open signature file '{}': {}", signature_file,
+                              strerror(errno));
+         return {};
+     }
+@@ -140,14 +140,14 @@ static std::optional<std::pair<std::vector<char>, int32_t>> read_signature(
+ static bool validate_signature(const std::vector<char>& signature, int32_t tree_size,
+                                size_t file_size, std::string* error) {
+     if (signature.size() > kMaxSignatureSize) {
+-        *error = std::format("Signature is too long: {}. Max allowed is {}", signature.size(),
++        *error = fmt::format("Signature is too long: {}. Max allowed is {}", signature.size(),
+                              kMaxSignatureSize);
+         return false;
+     }
+ 
+     if (Size expected = verity_tree_size_for_file(file_size); tree_size != expected) {
+         *error =
+-                std::format("Verity tree size mismatch [was {}, expected {}]", tree_size, expected);
++                fmt::format("Verity tree size mismatch [was {}, expected {}]", tree_size, expected);
+         return false;
+     }
+ 
+@@ -176,13 +176,13 @@ static std::optional<std::pair<unique_fd, size_t>> open_and_get_size(const std::
+                                                                      std::string* error) {
+     unique_fd fd(adb_open(file.c_str(), O_RDONLY));
+     if (fd < 0) {
+-        *error = std::format("Failed to open input file '{}': {}", file, strerror(errno));
++        *error = fmt::format("Failed to open input file '{}': {}", file, strerror(errno));
+         return {};
+     }
+ 
+     struct stat st;
+     if (fstat(fd.get(), &st)) {
+-        *error = std::format("Failed to stat input file '{}': {}", file, strerror(errno));
++        *error = fmt::format("Failed to stat input file '{}': {}", file, strerror(errno));
+         return {};
+     }
+ 
+@@ -205,7 +205,7 @@ static std::optional<std::vector<std::unique_ptr<ISDatabaseEntry>>> build_databa
+             return {};
+         }
+         if (requires_v4_signature(file) && signature_and_tree_size->first.empty()) {
+-            std::string error_msg = std::format("V4 signature missing for '{}'", file);
++            std::string error_msg = fmt::format("V4 signature missing for '{}'", file);
+             if (check_policy == CheckPolicy::ALLOW_MISSING_SIGNATURES) {
+                 fprintf(stderr, "%s.\n", error_msg.c_str());
+             } else {
+@@ -284,7 +284,7 @@ static std::optional<unique_fd> connect_and_send_database(
+     std::string inner_error;
+     auto connection_fd = unique_fd(send_abb_exec_command(command_args, &inner_error));
+     if (connection_fd < 0) {
+-        *error = std::format("Failed to run '{}': {}", android::base::Join(command_args, " "),
++        *error = fmt::format("Failed to run '{}': {}", android::base::Join(command_args, " "),
+                              inner_error);
+         return {};
+     }
+@@ -340,7 +340,7 @@ static bool wait_for_installation(int read_fd, std::string* error) {
+     std::string child_stdout;
+     child_stdout.resize(kMaxMessageSize);
+     if (!ReadFdExactly(read_fd, child_stdout.data(), kMaxMessageSize) && errno != 0) {
+-        *error = std::format("Failed to read output: {}", strerror(errno));
++        *error = fmt::format("Failed to read output: {}", strerror(errno));
+         return false;
+     }
+     // Truncate to '\0'. `ReadFdExactly` reads until the end of the steam and leaves the remaining
+@@ -386,7 +386,8 @@ static std::optional<Process> start_inc_server_and_stream_signed_files(
+         *error = "adb: failed to create socket pair for child to print to parent";
+         return {};
+     }
+-    auto [pipe_read_fd, pipe_write_fd] = print_fds;
++    auto pipe_read_fd = print_fds[0];
++    auto pipe_write_fd = print_fds[1];
+     auto read_fd_cleaner = android::base::make_scope_guard([&] { adb_close(pipe_read_fd); });
+     auto write_fd_cleaner = android::base::make_scope_guard([&] { adb_close(pipe_write_fd); });
+     close_on_exec(pipe_read_fd);
+diff --git a/client/incremental_utils.cpp b/client/incremental_utils.cpp
+index fae5f83..1eb7961 100644
+--- a/client/incremental_utils.cpp
++++ b/client/incremental_utils.cpp
+@@ -21,7 +21,6 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstring>
+-#include <format>
+ #include <numeric>
+ #include <optional>
+ #include <unordered_set>
+@@ -32,6 +31,7 @@
+ #include <android-base/strings.h>
+ #include <ziparchive/zip_archive.h>
+ #include <ziparchive/zip_writer.h>
++#include <fmt/format.h>
+ 
+ #include "adb_io.h"
+ #include "adb_trace.h"
+@@ -71,7 +71,7 @@ static inline std::optional<int32_t> read_int32(borrowed_fd fd, std::string* err
+     int32_t result;
+     if (!ReadFdExactly(fd, &result, sizeof(result))) {
+         *error =
+-                std::format("Failed to read int: {}", errno == 0 ? "End of file" : strerror(errno));
++                fmt::format("Failed to read int: {}", errno == 0 ? "End of file" : strerror(errno));
+         return {};
+     }
+     return result;
+@@ -79,7 +79,7 @@ static inline std::optional<int32_t> read_int32(borrowed_fd fd, std::string* err
+ 
+ static inline bool skip_int(borrowed_fd fd, std::string* error) {
+     if (adb_lseek(fd, 4, SEEK_CUR) < 0) {
+-        *error = std::format("Failed to seek: {}", strerror(errno));
++        *error = fmt::format("Failed to seek: {}", strerror(errno));
+         return false;
+     }
+     return true;
+@@ -104,7 +104,7 @@ static inline bool append_bytes_with_size(borrowed_fd fd, std::vector<char>* byt
+     }
+     int32_t size = int32_t(le32toh(*le_size));
+     if (size < 0 || size > *bytes_left) {
+-        *error = std::format("Invalid size {}", size);
++        *error = fmt::format("Invalid size {}", size);
+         return false;
+     }
+     if (size == 0) {
+@@ -115,7 +115,7 @@ static inline bool append_bytes_with_size(borrowed_fd fd, std::vector<char>* byt
+     bytes->resize(old_size + sizeof(*le_size) + size);
+     memcpy(bytes->data() + old_size, &le_size.value(), sizeof(*le_size));
+     if (!ReadFdExactly(fd, bytes->data() + old_size + sizeof(*le_size), size)) {
+-        *error = std::format("Failed to read data: {}",
++        *error = fmt::format("Failed to read data: {}",
+                              errno == 0 ? "End of file" : strerror(errno));
+         return false;
+     }
+@@ -129,7 +129,7 @@ static inline bool skip_bytes_with_size(borrowed_fd fd, std::string* error) {
+     }
+     int32_t size = int32_t(le32toh(*le_size));
+     if (size < 0) {
+-        *error = std::format("Invalid size {}", size);
++        *error = fmt::format("Invalid size {}", size);
+         return false;
+     }
+     if (adb_lseek(fd, size, SEEK_CUR) < 0) {
+@@ -177,7 +177,7 @@ std::optional<std::pair<off64_t, ssize_t>> skip_id_sig_headers(borrowed_fd fd, s
+     int32_t tree_size = int32_t(le32toh(*le_tree_size));  // size of the verity tree
+     off_t offset = adb_lseek(fd, 0, SEEK_CUR);
+     if (offset < 0) {
+-        *error = std::format("Failed to get offset: {}", strerror(errno));
++        *error = fmt::format("Failed to get offset: {}", strerror(errno));
+         return {};
+     }
+     return std::make_pair(offset, tree_size);
+diff --git a/client/main.cpp b/client/main.cpp
+index 73397fe..41a83a8 100644
+--- a/client/main.cpp
++++ b/client/main.cpp
+@@ -133,10 +133,6 @@ int adb_server_main(int is_daemon, const std::string& socket_spec, const char* o
+ 
+     init_reconnect_handler();
+ 
+-    if (mdns::is_enabled()) {
+-        init_mdns_transport_discovery();
+-    }
+-
+     if (!getenv("ADB_USB") || strcmp(getenv("ADB_USB"), "0") != 0) {
+         if (is_libusb_enabled()) {
+             libusb::usb_init();
+diff --git a/client/transport_mdns.cpp b/client/transport_mdns.cpp
+index e3aa9d7..03e481d 100644
+--- a/client/transport_mdns.cpp
++++ b/client/transport_mdns.cpp
+@@ -53,8 +53,8 @@ static void RequestConnectToDevice(const ServiceInfo& info) {
+     std::thread([=] {
+         VLOG(MDNS) << "Attempting to secure connect to instance '" << info << "'";
+         std::string response;
+-        connect_device(std::format("{}.{}", info.instance, info.service), &response);
+-        VLOG(MDNS) << std::format("secure connect to {} regtype {} ({}:{}) : {}", info.instance,
++        connect_device(fmt::format("{}.{}", info.instance, info.service), &response);
++        VLOG(MDNS) << fmt::format("secure connect to {} regtype {} ({}:{}) : {}", info.instance,
+                                   info.service, info.v4_address_string(), info.port, response);
+     }).detach();
+ }
+@@ -152,7 +152,7 @@ std::string mdns_check() {
+ std::string mdns_list_discovered_services() {
+     std::string result;
+     auto cb = [&](const ServiceInfo& si) {
+-        result += std::format("{}\t{}\t{}:{}\n", si.instance, si.service, si.v4_address_string(),
++        result += fmt::format("{}\t{}\t{}:{}\n", si.instance, si.service, si.v4_address_string(),
+                               si.port);
+     };
+     mdns::discovered_services.ForAllServices(cb);
+@@ -169,7 +169,7 @@ std::optional<ServiceInfo> mdns_get_connect_service_info(const std::string& name
+     }
+ 
+     std::string fq_service =
+-            std::format("{}.{}", mdns_instance->service_name, mdns_instance->transport_type);
++            fmt::format("{}.{}", mdns_instance->service_name, mdns_instance->transport_type);
+     return mdns::discovered_services.FindInstance(fq_service, mdns_instance->instance_name);
+ }
+ 
+diff --git a/client/usb_libusb_device.cpp b/client/usb_libusb_device.cpp
+index 2bb270e..f75178e 100644
+--- a/client/usb_libusb_device.cpp
++++ b/client/usb_libusb_device.cpp
+@@ -22,20 +22,24 @@
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+-#include <format>
+ #include <memory>
+ #include <mutex>
+ #include <thread>
+ #include <unordered_map>
+ #include <vector>
+ 
++#ifdef ANDROID_TOOLS_USE_BUNDLED_LIBUSB
+ #include <libusb/libusb.h>
++#else
++#include <libusb-1.0/libusb.h>
++#endif
+ 
+ #include <android-base/file.h>
+ #include <android-base/logging.h>
+ #include <android-base/stringprintf.h>
+ #include <android-base/strings.h>
+ #include <android-base/thread_annotations.h>
++#include <fmt/format.h>
+ 
+ #include "adb.h"
+ #include "adb_trace.h"
+@@ -251,8 +255,8 @@ bool LibUsbDevice::FindAdbInterface() {
+             const uint8_t endpoint_addr = endpoint_desc.bEndpointAddress;
+             const uint8_t endpoint_attr = endpoint_desc.bmAttributes;
+             VLOG(USB) << "Scanning endpoint=" << endpoint_num
+-                      << ", addr=" << std::format("{:#02x}", endpoint_addr)
+-                      << ", attr=" << std::format("{:#02x}", endpoint_attr);
++                      << ", addr=" << fmt::format("{:#02x}", endpoint_addr)
++                      << ", attr=" << fmt::format("{:#02x}", endpoint_attr);
+ 
+             const uint8_t transfer_type = endpoint_attr & LIBUSB_TRANSFER_TYPE_MASK;
+ 
+@@ -304,8 +308,8 @@ bool LibUsbDevice::FindAdbInterface() {
+     read_endpoint_ = bulk_in;
+ 
+     VLOG(USB) << "Found ADB interface=" << interface_num_
+-              << " bulk_in=" << std::format("{:#02x}", bulk_in)
+-              << " bulk_out=" << std::format("{:#02x}", bulk_out);
++              << " bulk_in=" << fmt::format("{:#02x}", bulk_in)
++              << " bulk_out=" << fmt::format("{:#02x}", bulk_out);
+     return true;
+ }
+ 
+@@ -455,7 +459,7 @@ bool LibUsbDevice::OpenDeviceHandle() {
+ 
+     int rc = libusb_open(device_, &device_handle_);
+     if (rc != 0) {
+-        VLOG(USB) << "Unable to open device: " << GetSerial() << " :" << libusb_strerror(rc);
++        VLOG(USB) << "Unable to open device: " << GetSerial() << " :" << libusb_strerror(static_cast<libusb_error>(rc));
+         return false;
+     }
+ 
+diff --git a/client/usb_libusb_device.h b/client/usb_libusb_device.h
+index bab3af4..3e4316f 100644
+--- a/client/usb_libusb_device.h
++++ b/client/usb_libusb_device.h
+@@ -24,7 +24,11 @@
+ #include <optional>
+ #include <string>
+ 
++#ifdef ANDROID_TOOLS_USE_BUNDLED_LIBUSB
+ #include "libusb/libusb.h"
++#else
++#include <libusb-1.0/libusb.h>
++#endif
+ 
+ // A session is started when a device is connected to a workstation. It ends upon its
+ // disconnection. For in-house hotplug, we generate a unique identifier based on the device
+diff --git a/client/usb_libusb_hotplug.cpp b/client/usb_libusb_hotplug.cpp
+index 5efc4c0..9570570 100644
+--- a/client/usb_libusb_hotplug.cpp
++++ b/client/usb_libusb_hotplug.cpp
+@@ -33,7 +33,13 @@
+ #include <thread>
+ #include <unordered_map>
+ 
++#include <fmt/format.h>
++
++#ifdef ANDROID_TOOLS_USE_BUNDLED_LIBUSB
+ #include "libusb/libusb.h"
++#else
++#include <libusb-1.0/libusb.h>
++#endif
+ 
+ using namespace std::chrono_literals;
+ 
+@@ -56,7 +62,7 @@ static void process_device(libusb_device* raw_device) {
+     }
+ 
+     if (!device->IsInitialized()) {
+-        VLOG(USB) << std::format("Can't init address='{}', serial='{}'", device->GetAddress(),
++        VLOG(USB) << fmt::format("Can't init address='{}', serial='{}'", device->GetAddress(),
+                                  device->GetSerial());
+         return;
+     }
+diff --git a/client/usb_libusb_hotplug.h b/client/usb_libusb_hotplug.h
+index 27d3ddf..3a2e2eb 100644
+--- a/client/usb_libusb_hotplug.h
++++ b/client/usb_libusb_hotplug.h
+@@ -18,7 +18,11 @@
+ 
+ #include "usb_libusb.h"
+ 
++#ifdef ANDROID_TOOLS_USE_BUNDLED_LIBUSB
+ #include <libusb/libusb.h>
++#else
++#include <libusb-1.0/libusb.h>
++#endif
+ 
+ namespace libusb {
+ 
+diff --git a/client/usb_libusb_inhouse_hotplug.cpp b/client/usb_libusb_inhouse_hotplug.cpp
+index dc42eba..1199e0c 100644
+--- a/client/usb_libusb_inhouse_hotplug.cpp
++++ b/client/usb_libusb_inhouse_hotplug.cpp
+@@ -23,7 +23,11 @@
+ #include "adb_trace.h"
+ #include "client/usb_libusb_hotplug.h"
+ 
++#ifdef ANDROID_TOOLS_USE_BUNDLED_LIBUSB
+ #include "libusb/libusb.h"
++#else
++#include <libusb-1.0/libusb.h>
++#endif
+ 
+ namespace libusb_inhouse_hotplug {
+ 
+diff --git a/client/usb_linux.cpp b/client/usb_linux.cpp
+index 96d7a8a..9a90f00 100644
+--- a/client/usb_linux.cpp
++++ b/client/usb_linux.cpp
+@@ -76,8 +76,8 @@ struct usb_handle {
+     // to fill in those values, ignore this warning.
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wgnu-variable-sized-type-not-at-end"
+-    usbdevfs_urb urb_in;
+-    usbdevfs_urb urb_out;
++    usbdevfs_urb *urb_in;
++    usbdevfs_urb *urb_out;
+ #pragma clang diagnostic pop
+ 
+     bool urb_in_busy = false;
+@@ -316,7 +316,7 @@ static int usb_bulk_write(usb_handle* h, const void* data, int len) {
+     std::unique_lock<std::mutex> lock(h->mutex);
+     D("++ usb_bulk_write ++");
+ 
+-    usbdevfs_urb* urb = &h->urb_out;
++    usbdevfs_urb* urb = h->urb_out;
+     memset(urb, 0, sizeof(*urb));
+     urb->type = USBDEVFS_URB_TYPE_BULK;
+     urb->endpoint = h->ep_out;
+@@ -355,7 +355,7 @@ static int usb_bulk_read(usb_handle* h, void* data, int len) {
+     std::unique_lock<std::mutex> lock(h->mutex);
+     D("++ usb_bulk_read ++");
+ 
+-    usbdevfs_urb* urb = &h->urb_in;
++    usbdevfs_urb* urb = h->urb_in;
+     memset(urb, 0, sizeof(*urb));
+     urb->type = USBDEVFS_URB_TYPE_BULK;
+     urb->endpoint = h->ep_in;
+@@ -400,7 +400,7 @@ static int usb_bulk_read(usb_handle* h, void* data, int len) {
+         }
+         D("[ urb @%p status = %d, actual = %d ]", out, out->status, out->actual_length);
+ 
+-        if (out == &h->urb_in) {
++        if (out == h->urb_in) {
+             D("[ reap urb - IN complete ]");
+             h->urb_in_busy = false;
+             if (urb->status != 0) {
+@@ -409,7 +409,7 @@ static int usb_bulk_read(usb_handle* h, void* data, int len) {
+             }
+             return urb->actual_length;
+         }
+-        if (out == &h->urb_out) {
++        if (out == h->urb_out) {
+             D("[ reap urb - OUT compelete ]");
+             h->urb_out_busy = false;
+             h->cv.notify_all();
+@@ -513,10 +513,10 @@ void usb_kick(usb_handle* h) {
+             ** but this ensures that a reader blocked on REAPURB
+             ** will get unblocked
+             */
+-            ioctl(h->fd, USBDEVFS_DISCARDURB, &h->urb_in);
+-            ioctl(h->fd, USBDEVFS_DISCARDURB, &h->urb_out);
+-            h->urb_in.status = -ENODEV;
+-            h->urb_out.status = -ENODEV;
++            ioctl(h->fd, USBDEVFS_DISCARDURB, h->urb_in);
++            ioctl(h->fd, USBDEVFS_DISCARDURB, h->urb_out);
++            h->urb_in->status = -ENODEV;
++            h->urb_out->status = -ENODEV;
+             h->urb_in_busy = false;
+             h->urb_out_busy = false;
+             h->cv.notify_all();
+@@ -532,6 +532,8 @@ int usb_close(usb_handle* h) {
+ 
+     D("-- usb close %p (fd = %d) --", h, h->fd);
+ 
++    delete h->urb_in;
++    delete h->urb_out;
+     delete h;
+ 
+     return 0;
+@@ -585,6 +587,8 @@ static void register_device(const char* dev_name, const char* dev_path, unsigned
+     usb->ep_out = ep_out;
+     usb->zero_mask = zero_mask;
+     usb->max_packet_size = max_packet_size;
++    usb->urb_in = new usbdevfs_urb;
++    usb->urb_out = new usbdevfs_urb;
+ 
+     // Initialize mark so we don't get garbage collected after the device scan.
+     usb->mark = true;
+diff --git a/client/usb_osx.cpp b/client/usb_osx.cpp
+index 0e5af48..730150b 100644
+--- a/client/usb_osx.cpp
++++ b/client/usb_osx.cpp
+@@ -41,6 +41,7 @@
+ #include <android-base/logging.h>
+ #include <android-base/stringprintf.h>
+ #include <android-base/thread_annotations.h>
++#include <fmt/format.h>
+ 
+ #include "adb.h"
+ #include "transport.h"
+@@ -388,7 +389,7 @@ static std::string darwinErrorToString(IOReturn result) {
+         case kIOUSBUnknownPipeErr:
+             return "pipe ref not recognized";
+         default:
+-            return std::format("unknown error ({:#x})", result);
++            return fmt::format("unknown error ({:#x})", result);
+     }
+ }
+ 
+diff --git a/daemon/main.cpp b/daemon/main.cpp
+index 3d3f302..f85b6ff 100644
+--- a/daemon/main.cpp
++++ b/daemon/main.cpp
+@@ -258,52 +258,11 @@ int adbd_main() {
+     // adbd_auth_init will spawn a thread, so we need to defer it until after selinux transitions.
+     adbd_auth_init();
+ 
+-    bool is_usb = false;
+-
+-#if defined(__ANDROID__)
+-    if (access(USB_FFS_ADB_EP0, F_OK) == 0) {
+-        // Listen on USB.
+-        usb_init();
+-        is_usb = true;
+-    }
+-#endif
+-
+-    // If one of these properties is set, also listen on that port.
+-    // If one of the properties isn't set and we couldn't listen on usb, listen
+-    // on the default port.
+-    std::vector<std::string> addrs;
+-    std::string prop_addr = android::base::GetProperty("service.adb.listen_addrs", "");
+-    if (prop_addr.empty()) {
+-        std::string prop_port = android::base::GetProperty("service.adb.tcp.port", "");
+-        if (prop_port.empty()) {
+-            prop_port = android::base::GetProperty("persist.adb.tcp.port", "");
+-        }
+-
+-#if !defined(__ANDROID__)
+-        if (prop_port.empty() && getenv("ADBD_PORT")) {
+-            prop_port = getenv("ADBD_PORT");
+-        }
+-#endif
+-
+-        int port;
+-        if (sscanf(prop_port.c_str(), "%d", &port) == 1 && port > 0) {
+-            D("using tcp port=%d", port);
+-            // Listen on TCP and VSOCK port specified by service.adb.tcp.port property.
+-            addrs.push_back(android::base::StringPrintf("tcp:%d", port));
+-            addrs.push_back(android::base::StringPrintf("vsock:%d", port));
+-            setup_adb(addrs);
+-        } else if (!is_usb) {
+-            // Listen on default port.
+-            addrs.push_back(
+-                    android::base::StringPrintf("tcp:%d", DEFAULT_ADB_LOCAL_TRANSPORT_PORT));
+-            addrs.push_back(
+-                    android::base::StringPrintf("vsock:%d", DEFAULT_ADB_LOCAL_TRANSPORT_PORT));
+-            setup_adb(addrs);
+-        }
+-    } else {
+-        addrs = android::base::Split(prop_addr, ",");
+-        setup_adb(addrs);
++    if (access(USB_FFS_ADB_EP0, R_OK | W_OK) != 0) {
++        PLOG(ERROR) << "ADB FunctionFS is unavailable";
++        return 1;
+     }
++    usb_init();
+ 
+     LOG(INFO) << "adbd started";
+ 
+diff --git a/daemon/shell_service.cpp b/daemon/shell_service.cpp
+index 0b71b03..be06179 100644
+--- a/daemon/shell_service.cpp
++++ b/daemon/shell_service.cpp
+@@ -254,6 +254,12 @@ bool Subprocess::ForkAndExec(std::string* error) {
+ 
+     // Construct the environment for the child before we fork.
+     passwd* pw = getpwuid(getuid());
++    const char* configured_shell = getenv("ADBD_SHELL");
++    std::string shell_path = _PATH_BSHELL;
++    if (configured_shell != nullptr && configured_shell[0] != '\0') {
++        shell_path = configured_shell;
++    }
++    std::string login_shell = "-" + shell_path;
+     std::unordered_map<std::string, std::string> env;
+     if (environ) {
+         char** current = environ;
+@@ -273,8 +279,8 @@ bool Subprocess::ForkAndExec(std::string* error) {
+         env["HOME"] = pw->pw_dir;
+         env["HOSTNAME"] = GetHostName();
+         env["LOGNAME"] = pw->pw_name;
+-        env["SHELL"] = pw->pw_shell;
+-        env["TMPDIR"] = "/data/local/tmp";
++        env["SHELL"] = shell_path;
++        env["TMPDIR"] = "/tmp";
+         env["USER"] = pw->pw_name;
+     }
+ 
+@@ -388,11 +394,13 @@ bool Subprocess::ForkAndExec(std::string* error) {
+ 
+         if (command_.empty()) {
+             // Spawn a login shell if we don't have a command.
+-            execle(_PATH_BSHELL, "-" _PATH_BSHELL, nullptr, cenv.data());
++            execle(shell_path.c_str(), login_shell.c_str(), nullptr, cenv.data());
+         } else {
+-            execle(_PATH_BSHELL, _PATH_BSHELL, "-c", command_.c_str(), nullptr, cenv.data());
++            execle(shell_path.c_str(), shell_path.c_str(), "-c", command_.c_str(), nullptr,
++                   cenv.data());
+         }
+-        WriteFdExactly(child_error_sfd, "exec '" _PATH_BSHELL "' failed: ");
++        WriteFdExactly(child_error_sfd,
++                       android::base::StringPrintf("exec '%s' failed: ", shell_path.c_str()));
+         WriteFdExactly(child_error_sfd, strerror(errno));
+         child_error_sfd.reset(-1);
+         _Exit(1);
+diff --git a/daemon/usb.cpp b/daemon/usb.cpp
+index f442961..4fa9a28 100644
+--- a/daemon/usb.cpp
++++ b/daemon/usb.cpp
+@@ -42,14 +42,20 @@
+ 
+ #include <android-base/logging.h>
+ #include <android-base/macros.h>
++#include <android-base/scopeguard.h>
++#include <android-base/thread_annotations.h>
++
++#if defined(__ANDROID__)
+ #include <android-base/parsebool.h>
+ #include <android-base/properties.h>
+-#include <android-base/thread_annotations.h>
++#endif
+ 
+ #include "adb_unique_fd.h"
+ #include "adb_utils.h"
+ #include "apacket_reader.h"
++#if defined(__ANDROID__)
+ #include "daemon/property_monitor.h"
++#endif
+ #include "daemon/usb_ffs.h"
+ #include "sysdeps/chrono.h"
+ #include "transfer_id.h"
+@@ -405,6 +411,9 @@ struct UsbFfsConnection : public Connection {
+         CHECK(!worker_started_);
+         worker_started_ = true;
+         worker_thread_ = std::thread([this]() {
++            auto mark_exited = android::base::make_scope_guard([this]() {
++                worker_exited_ = true;
++            });
+             adb_thread_setname("UsbFfs-worker");
+             VLOG(USB) << "UsbFfs-worker thread spawned";
+ 
+@@ -438,23 +447,16 @@ struct UsbFfsConnection : public Connection {
+         }
+ 
+         pthread_t worker_thread_handle = worker_thread_.native_handle();
+-        while (true) {
++        // pthread_kill(thread, 0) can succeed after a joinable thread has exited.
++        while (!worker_exited_) {
+             int rc = pthread_kill(worker_thread_handle, kInterruptionSignal);
+             if (rc != 0) {
+-                LOG(ERROR) << "failed to send interruption signal to worker: " << strerror(rc);
++                if (rc != ESRCH) {
++                    LOG(ERROR) << "failed to interrupt USB worker: " << strerror(rc);
++                }
+                 break;
+             }
+-
+             std::this_thread::sleep_for(100ms);
+-
+-            rc = pthread_kill(worker_thread_handle, 0);
+-            if (rc == 0) {
+-                continue;
+-            } else if (rc == ESRCH) {
+-                break;
+-            } else {
+-                LOG(ERROR) << "failed to send interruption signal to worker: " << strerror(rc);
+-            }
+         }
+ 
+         worker_thread_.join();
+@@ -688,6 +690,7 @@ struct UsbFfsConnection : public Connection {
+     std::thread monitor_thread_;
+ 
+     bool worker_started_;
++    std::atomic<bool> worker_exited_ = false;
+     std::thread worker_thread_;
+ 
+     std::atomic<bool> stopped_;
+@@ -725,6 +728,7 @@ struct UsbFfsConnection : public Connection {
+ static void usb_ffs_open_thread() {
+     adb_thread_setname("usb ffs open");
+ 
++#if defined(__ANDROID__)
+     // When the device is acting as a USB host, we'll be unable to bind to the USB gadget on kernels
+     // that don't carry a downstream patch to enable that behavior.
+     //
+@@ -738,6 +742,7 @@ static void usb_ffs_open_thread() {
+         // Return false (i.e. break out of PropertyMonitor::Run) when the property != 1.
+         return android::base::ParseBool(value) == android::base::ParseBoolResult::kTrue;
+     });
++#endif
+ 
+     while (true) {
+         unique_fd control;
+@@ -748,11 +753,13 @@ static void usb_ffs_open_thread() {
+             continue;
+         }
+ 
++#if defined(__ANDROID__)
+         if (android::base::GetBoolProperty(kPropertyUsbDisabled, false)) {
+             VLOG(USB) << "pausing USB due to " << kPropertyUsbDisabled;
+             prop_mon.Run();
+             VLOG(USB) << "resuming USB";
+         }
++#endif
+ 
+         atransport* transport = new atransport(kTransportUsb);
+         transport->serial = "UsbFfs";
+@@ -763,6 +770,11 @@ static void usb_ffs_open_thread() {
+                 std::move(destruction_notifier)));
+         register_transport(transport);
+         future.wait();
++#if !defined(__ANDROID__)
++        // Closing FunctionFS unbinds the standalone configfs gadget. Let the
++        // service recreate the endpoints and bind the complete gadget again.
++        _exit(EXIT_SUCCESS);
++#endif
+     }
+ }
+ 
+diff --git a/daemon/usb_ffs.cpp b/daemon/usb_ffs.cpp
+index e538ca8..22faf09 100644
+--- a/daemon/usb_ffs.cpp
++++ b/daemon/usb_ffs.cpp
+@@ -24,9 +24,12 @@
+ #include <linux/usb/functionfs.h>
+ 
+ #include <android-base/logging.h>
+-#include <android-base/properties.h>
+ #include <android-base/unique_fd.h>
+ 
++#if defined(__ANDROID__)
++#include <android-base/properties.h>
++#endif
++
+ #include "adb.h"
+ 
+ #define MAX_PACKET_SIZE_FS 64
+@@ -210,22 +213,27 @@ struct usb_ext_compat_desc os_desc_compat = {
+     .Reserved2 = {0},
+ };
+ 
+-static struct usb_os_desc_header os_desc_header = {
+-    .interface = cpu_to_le32(0),
+-    .dwLength = cpu_to_le32(sizeof(os_desc_header) + sizeof(os_desc_compat)),
+-    .bcdVersion = cpu_to_le32(1),
+-    .wIndex = cpu_to_le32(4),
+-    .bCount = cpu_to_le32(1),
+-    .Reserved = cpu_to_le32(0),
+-};
++static struct usb_os_desc_header make_os_desc_header(uint32_t length, uint16_t index,
++                                                     uint16_t count) {
++    struct usb_os_desc_header header = {};
++    header.interface = 0;
++    header.dwLength = cpu_to_le32(length);
++    header.bcdVersion = cpu_to_le16(1);
++    header.wIndex = cpu_to_le16(index);
++    if (index == 4) {
++        header.bCount = static_cast<uint8_t>(count);
++        header.Reserved = 0;
++    } else {
++        header.wCount = cpu_to_le16(count);
++    }
++    return header;
++}
+ 
+-static struct usb_os_desc_header os_prop_header = {
+-    .interface = cpu_to_le32(0),
+-    .dwLength = cpu_to_le32(sizeof(os_desc_header) + sizeof(os_prop_values)),
+-    .bcdVersion = cpu_to_le32(1),
+-    .wIndex = cpu_to_le32(5),
+-    .wCount = cpu_to_le16(1),
+-};
++static struct usb_os_desc_header os_desc_header = make_os_desc_header(
++        sizeof(struct usb_os_desc_header) + sizeof(os_desc_compat), 4, 1);
++
++static struct usb_os_desc_header os_prop_header = make_os_desc_header(
++        sizeof(struct usb_os_desc_header) + sizeof(os_prop_values), 5, 1);
+ 
+ #define STR_INTERFACE_ "ADB Interface"
+ 
+@@ -299,7 +307,9 @@ bool open_functionfs(android::base::unique_fd* out_control, android::base::uniqu
+             return false;
+         }
+         // Signal only when writing the descriptors to ffs
++#if defined(__ANDROID__)
+         android::base::SetProperty("sys.usb.ffs.ready", "1");
++#endif
+     }
+ 
+     bulk_out.reset(adb_open(USB_FFS_ADB_OUT, O_RDONLY));
+diff --git a/pairing_auth/include/adb/pairing/pairing_auth.h b/pairing_auth/include/adb/pairing/pairing_auth.h
+index ee0412f..83f40a9 100644
+--- a/pairing_auth/include/adb/pairing/pairing_auth.h
++++ b/pairing_auth/include/adb/pairing/pairing_auth.h
+@@ -18,13 +18,14 @@
+ 
+ #include <stddef.h>
+ #include <stdint.h>
+-#include <sys/cdefs.h>
+ 
+ #if !defined(__INTRODUCED_IN)
+ #define __INTRODUCED_IN(__api_level) /* nothing */
+ #endif
+ 
+-__BEGIN_DECLS
++#ifdef __cplusplus
++extern "C" {
++#endif
+ 
+ /**
+  * PairingAuthCtx is a wrapper around the SPAKE2 protocol + cipher initialization
+@@ -181,4 +182,6 @@ size_t pairing_auth_safe_decrypted_size(PairingAuthCtx* ctx, const uint8_t* buf,
+ bool pairing_auth_decrypt(PairingAuthCtx* ctx, const uint8_t* inbuf, size_t inlen, uint8_t* outbuf,
+                           size_t* outlen) __INTRODUCED_IN(30);
+ 
+-__END_DECLS
++#ifdef __cplusplus
++}
++#endif
+diff --git a/pairing_connection/include/adb/pairing/pairing_connection.h b/pairing_connection/include/adb/pairing/pairing_connection.h
+index 9876417..8e63db7 100644
+--- a/pairing_connection/include/adb/pairing/pairing_connection.h
++++ b/pairing_connection/include/adb/pairing/pairing_connection.h
+@@ -18,7 +18,6 @@
+ 
+ #include <stddef.h>
+ #include <stdint.h>
+-#include <sys/cdefs.h>
+ 
+ #if !defined(__INTRODUCED_IN)
+ #define __INTRODUCED_IN(__api_level) /* nothing */
+@@ -35,7 +34,9 @@
+ //
+ // If both sides have authenticated, they will exchange their peer information
+ // (see #PeerInfo).
+-__BEGIN_DECLS
++#ifdef __cplusplus
++extern "C" {
++#endif
+ 
+ const uint32_t kMaxPeerInfoSize = 8192;
+ struct PeerInfo {
+@@ -125,4 +126,6 @@ PairingConnectionCtx* pairing_connection_server_new(const uint8_t* pswd, size_t
+ // @param ctx the PairingConnectionCtx instance to destroy. Will abort if null.
+ void pairing_connection_destroy(PairingConnectionCtx* ctx) __INTRODUCED_IN(30);
+ 
+-__END_DECLS
++#ifdef __cplusplus
++}
++#endif
+diff --git a/pairing_connection/include/adb/pairing/pairing_server.h b/pairing_connection/include/adb/pairing/pairing_server.h
+index 9e7b69f..babff94 100644
+--- a/pairing_connection/include/adb/pairing/pairing_server.h
++++ b/pairing_connection/include/adb/pairing/pairing_server.h
+@@ -18,7 +18,6 @@
+ 
+ #include <stddef.h>
+ #include <stdint.h>
+-#include <sys/cdefs.h>
+ 
+ #include <functional>
+ #include <memory>
+@@ -31,7 +30,9 @@
+ #define __INTRODUCED_IN(__api_level) /* nothing */
+ #endif
+ 
+-__BEGIN_DECLS
++#ifdef __cplusplus
++extern "C" {
++#endif
+ 
+ // PairingServerCtx is a wrapper around the #PairingConnectionCtx APIs,
+ // which handles multiple client connections.
+@@ -106,4 +107,6 @@ PairingServerCtx* pairing_server_new_no_cert(const uint8_t* pswd, size_t pswd_le
+ // @param ctx the PairingServerCtx instance to destroy.
+ void pairing_server_destroy(PairingServerCtx* ctx) __INTRODUCED_IN(30);
+ 
+-__END_DECLS
++#ifdef __cplusplus
++}
++#endif
+diff --git a/socket_spec.cpp b/socket_spec.cpp
+index 5053e36..1fe59be 100644
+--- a/socket_spec.cpp
++++ b/socket_spec.cpp
+@@ -70,6 +70,8 @@ struct LocalSocketType {
+ static auto& kLocalSocketTypes = *new std::unordered_map<std::string, LocalSocketType>({
+ #if ADB_HOST
+     { "local", { ANDROID_SOCKET_NAMESPACE_FILESYSTEM, !ADB_WINDOWS } },
++#elif defined(ADB_STANDALONE_LINUX)
++    { "local", { ANDROID_SOCKET_NAMESPACE_ABSTRACT, ADB_LINUX } },
+ #else
+     { "local", { ANDROID_SOCKET_NAMESPACE_RESERVED, !ADB_WINDOWS } },
+ #endif
+@@ -222,29 +224,7 @@ bool socket_spec_connect(unique_fd* fd, std::string_view address, int* port, std
+         if (tcp_host_is_local(hostname)) {
+             fd->reset(network_loopback_client(port_value, SOCK_STREAM, error));
+         } else {
+-#if ADB_HOST
+-            // Check if the address is an mdns service we can connect to.
+-            if (auto mdns_info = mdns_get_connect_service_info(std::string(address.substr(4)));
+-                mdns_info != std::nullopt) {
+-                fd->reset(network_connect(mdns_info->v4_address_string(), mdns_info->port,
+-                                          SOCK_STREAM, 0, error));
+-                if (fd->get() != -1) {
+-                    // TODO(joshuaduong): We still show the ip address for the serial. Change it to
+-                    // use the mdns instance name, so we can adjust to address changes on
+-                    // reconnects.
+-                    port_value = mdns_info->port;
+-                    if (serial) {
+-                        *serial = std::format("{}.{}", mdns_info->instance, mdns_info->service);
+-                    }
+-                }
+-            } else {
+-                fd->reset(network_connect(hostname, port_value, SOCK_STREAM, 0, error));
+-            }
+-#else
+-            // Disallow arbitrary connections in adbd.
+-            *error = "adbd does not support arbitrary tcp connections";
+-            return false;
+-#endif
++            fd->reset(network_connect(hostname, port_value, SOCK_STREAM, 0, error));
+         }
+ 
+         if (fd->get() > 0) {
+diff --git a/sysdeps.h b/sysdeps.h
+index e973e0e..fd0d4a9 100644
+--- a/sysdeps.h
++++ b/sysdeps.h
+@@ -62,6 +62,12 @@ static inline void* mempcpy(void* dst, const void* src, size_t n) {
+ 
+ std::optional<ssize_t> network_peek(borrowed_fd fd);
+ 
++// Clang-only nullability specifiers
++#ifndef __clang__
++#define _Nonnull
++#define _Nullable
++#endif
++
+ #ifdef _WIN32
+ 
+ #include <ctype.h>
+@@ -556,8 +562,10 @@ static inline int adb_pwrite(int fd, const void* buf, size_t len, off64_t offset
+ #endif
+ }
+ 
++#ifdef write
+ #undef   write
+ #define  write  ___xxx_write
++#endif
+ #undef pwrite
+ #define pwrite ___xxx_pwrite
+ 
+@@ -757,7 +765,7 @@ static inline int cast_handle_to_int(int fd) {
+ class Process {
+   public:
+     constexpr explicit Process(pid_t pid) : pid_(pid) {}
+-    constexpr Process(Process&& other) : pid_(std::exchange(other.pid_, -1)) {}
++    Process(Process&& other) : pid_(std::exchange(other.pid_, -1)) {}
+ 
+     constexpr explicit operator bool() const { return pid_ >= 0; }
+ 
+diff --git a/sysdeps/posix/network.cpp b/sysdeps/posix/network.cpp
+index a4d9013..ec4c7c8 100644
+--- a/sysdeps/posix/network.cpp
++++ b/sysdeps/posix/network.cpp
+@@ -22,6 +22,7 @@
+ #include <sys/socket.h>
+ 
+ #include <string>
++#include <string.h>
+ 
+ #include <android-base/logging.h>
+ #include <android-base/stringprintf.h>
+diff --git a/sysdeps/uio.h b/sysdeps/uio.h
+index f3ace64..266a20b 100644
+--- a/sysdeps/uio.h
++++ b/sysdeps/uio.h
+@@ -34,6 +34,7 @@ ssize_t adb_writev(borrowed_fd fd, const adb_iovec* iov, int iovcnt);
+ 
+ #else
+ 
++#include <limits.h>
+ #include <sys/uio.h>
+ using adb_iovec = struct iovec;
+ inline ssize_t adb_writev(borrowed_fd fd, const adb_iovec* iov, int iovcnt) {
+diff --git a/tls/tls_connection.cpp b/tls/tls_connection.cpp
+index 0ea3605..26dc927 100644
+--- a/tls/tls_connection.cpp
++++ b/tls/tls_connection.cpp
+@@ -17,6 +17,7 @@
+ #include "adb/tls/tls_connection.h"
+ 
+ #include <limits.h>
++#include <string.h>
+ 
+ #include <algorithm>
+ #include <vector>
+diff --git a/transport.cpp b/transport.cpp
+index c5fe0aa..f0e0f1a 100644
+--- a/transport.cpp
++++ b/transport.cpp
+@@ -36,9 +36,11 @@
+ #include <string>
+ #include <thread>
+ 
++#if !ADB_LINUX_TCP_ONLY
+ #include <adb/crypto/rsa_2048_key.h>
+ #include <adb/crypto/x509_generator.h>
+ #include <adb/tls/tls_connection.h>
++#endif
+ #include <android-base/logging.h>
+ #include <android-base/no_destructor.h>
+ #include <android-base/parsenetaddress.h>
+@@ -46,6 +48,7 @@
+ #include <android-base/strings.h>
+ #include <android-base/thread_annotations.h>
+ #include <diagnose_usb.h>
++#include <fmt/format.h>
+ 
+ #include "adb.h"
+ #include "adb_auth.h"
+@@ -62,11 +65,13 @@
+ #include "client/usb.h"
+ #endif
+ 
++#if !ADB_LINUX_TCP_ONLY
+ using namespace adb::crypto;
+ using namespace adb::tls;
++using TlsError = TlsConnection::TlsError;
++#endif
+ using namespace std::string_literals;
+ using android::base::ScopedLockAssertion;
+-using TlsError = TlsConnection::TlsError;
+ 
+ static void remove_transport(atransport* transport);
+ static void transport_destroy(atransport* transport);
+@@ -451,6 +456,7 @@ FdConnection::FdConnection(unique_fd fd) : fd_(std::move(fd)) {}
+ FdConnection::~FdConnection() {}
+ 
+ bool FdConnection::DispatchRead(void* buf, size_t len) {
++#if !ADB_LINUX_TCP_ONLY
+     if (tls_ != nullptr) {
+         // The TlsConnection doesn't allow 0 byte reads
+         if (len == 0) {
+@@ -458,11 +464,13 @@ bool FdConnection::DispatchRead(void* buf, size_t len) {
+         }
+         return tls_->ReadFully(buf, len);
+     }
++#endif
+ 
+     return ReadFdExactly(fd_.get(), buf, len);
+ }
+ 
+ bool FdConnection::DispatchWrite(void* buf, size_t len) {
++#if !ADB_LINUX_TCP_ONLY
+     if (tls_ != nullptr) {
+         // The TlsConnection doesn't allow 0 byte writes
+         if (len == 0) {
+@@ -470,6 +478,7 @@ bool FdConnection::DispatchWrite(void* buf, size_t len) {
+         }
+         return tls_->WriteFully(std::string_view(reinterpret_cast<const char*>(buf), len));
+     }
++#endif
+ 
+     return WriteFdExactly(fd_.get(), buf, len);
+ }
+@@ -512,6 +521,11 @@ bool FdConnection::Write(apacket* packet) {
+ }
+ 
+ bool FdConnection::DoTlsHandshake(RSA* key, std::string* auth_key) {
++#if ADB_LINUX_TCP_ONLY
++    (void)key;
++    (void)auth_key;
++    return false;
++#else
+     bssl::UniquePtr<EVP_PKEY> evp_pkey(EVP_PKEY_new());
+     if (!EVP_PKEY_set1_RSA(evp_pkey.get(), key)) {
+         LOG(ERROR) << "EVP_PKEY_set1_RSA failed";
+@@ -555,6 +569,7 @@ bool FdConnection::DoTlsHandshake(RSA* key, std::string* auth_key) {
+ 
+     tls_.reset();
+     return false;
++#endif
+ }
+ 
+ void FdConnection::Close() {
+@@ -563,7 +578,7 @@ void FdConnection::Close() {
+ }
+ 
+ void send_packet(apacket* p, atransport* t) {
+-    VLOG(PACKETS) << std::format("packet --> {}{}{}{}", ((char*)(&(p->msg.command)))[0],
++    VLOG(PACKETS) << fmt::format("packet --> {}{}{}{}", ((char*)(&(p->msg.command)))[0],
+                                  ((char*)(&(p->msg.command)))[1], ((char*)(&(p->msg.command)))[2],
+                                  ((char*)(&(p->msg.command)))[3]);
+ 
+@@ -1210,27 +1225,29 @@ const FeatureSet& supported_features() {
+         // clang-format off
+         FeatureSet result {
+             kFeatureShell2,
+-            kFeatureCmd,
+             kFeatureStat2,
+             kFeatureLs2,
+             kFeatureFixedPushMkdir,
+-            kFeatureApex,
+-            kFeatureAbb,
+             kFeatureFixedPushSymlinkTimestamp,
+-            kFeatureAbbExec,
+-            kFeatureRemountShell,
+-            kFeatureTrackApp,
+             kFeatureSendRecv2,
+             kFeatureSendRecv2Brotli,
+             kFeatureSendRecv2LZ4,
+             kFeatureSendRecv2Zstd,
+             kFeatureSendRecv2DryRunSend,
++            kFeatureDevRaw,
++#if !ADB_LINUX_TCP_ONLY
++            kFeatureCmd,
++            kFeatureApex,
++            kFeatureAbb,
++            kFeatureAbbExec,
++            kFeatureRemountShell,
++            kFeatureTrackApp,
+             kFeatureOpenscreenMdns,
+             kFeatureDeviceTrackerProtoFormat,
+-            kFeatureDevRaw,
+             kFeatureAppInfo,
+             kFeatureServerStatus,
+             kFeatureTrackMdns,
++#endif
+         };
+         // clang-format on
+ 
+diff --git a/transport.h b/transport.h
+index ed130af..1099517 100644
+--- a/transport.h
++++ b/transport.h
+@@ -36,7 +36,11 @@
+ 
+ #include <android-base/macros.h>
+ #include <android-base/thread_annotations.h>
++#if ADB_LINUX_TCP_ONLY
++typedef struct rsa_st RSA;
++#else
+ #include <openssl/rsa.h>
++#endif
+ 
+ #include "adb.h"
+ #include "adb_unique_fd.h"
+@@ -216,7 +220,9 @@ struct FdConnection : public BlockingConnection {
+     bool DispatchWrite(void* buf, size_t len);
+ 
+     unique_fd fd_;
++#if !ADB_LINUX_TCP_ONLY
+     std::unique_ptr<adb::tls::TlsConnection> tls_;
++#endif
+ };
+ 
+ // Waits for a transport's connection to be not pending. This is a separate
+diff --git a/types.h b/types.h
+index ce88118..98efe4e 100644
+--- a/types.h
++++ b/types.h
+@@ -255,7 +255,6 @@ struct IOVector {
+ 
+         size_t offset = 0;
+         iterate_blocks([&offset, &result](const char* data, size_t len) {
+-            static_assert(std::is_standard_layout<decltype(result)>());
+             memcpy(&result[offset], data, len);
+             offset += len;
+         });
+@@ -372,13 +371,13 @@ struct enable_weak_from_this {
+         }
+     }
+ 
+-    weak_ptr<T> weak() { return weak_ptr<T>(static_cast<T*>(this)); }
++    ::weak_ptr<T> weak() { return ::weak_ptr<T>(static_cast<T*>(this)); }
+ 
+     void schedule_deletion() {
+         fdevent_run_on_looper([this]() { delete static_cast<T*>(this); });
+     }
+ 
+   private:
+-    friend struct weak_ptr<T>;
+-    std::vector<weak_ptr<T>*> weak_ptrs_;
++    friend struct ::weak_ptr<T>;
++    std::vector<::weak_ptr<T>*> weak_ptrs_;
+ };

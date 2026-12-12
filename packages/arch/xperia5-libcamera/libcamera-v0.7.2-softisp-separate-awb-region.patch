@@ -1,0 +1,191 @@
+libcamera: software_isp: meter white balance separately from exposure
+
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -43,6 +43,10 @@
+ 	 * \brief A histogram of luminance values of all the sampled pixels
+ 	 */
+ 	Histogram yHistogram;
++
++	/* The central white-balance region, if the renderer supplies one. */
++	RGB<uint64_t> awbSum;
++	uint64_t awbSamples;
+ };
+ 
+ } /* namespace libcamera */
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -54,6 +54,7 @@
+ 
+ 	int configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount = 1);
+ 	void setWindow(const Rectangle &window);
++	void setAwbWindow(const Rectangle &window) { awbWindow_ = window; }
+ 	void startFrame(uint32_t frame);
+ 	void finishFrame(uint32_t frame, uint32_t bufferId);
+ 	void processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input);
+@@ -86,7 +87,7 @@
+ 
+ private:
+ 	using statsProcessFn = void (SwStatsCpu::*)(const uint8_t *src[], SwIspStats &stats);
+-	using processFrameFn = void (SwStatsCpu::*)(MappedFrameBuffer &in);
++	using processFrameFn = void (SwStatsCpu::*)(MappedFrameBuffer &in, SwIspStats &stats);
+ 
+ 	int setupStandardBayerOrder(BayerFormat::Order order);
+ 	/* Bayer 8 bpp unpacked */
+@@ -102,7 +103,7 @@
+ 	void statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats);
+ 	void statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats);
+ 
+-	void processBayerFrame2(MappedFrameBuffer &in);
++	void processBayerFrame2(MappedFrameBuffer &in, SwIspStats &stats);
+ 
+ 	processFrameFn processFrame_;
+ 
+@@ -114,6 +115,8 @@
+ 	unsigned int ySkipMask_;
+ 
+ 	Rectangle window_;
++	Rectangle awbWindow_;
++	SwIspStats awbStats_{};
+ 
+ 	Size patternSize_;
+ 
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -10,6 +10,8 @@
+  */
+ 
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
++
++#include <numeric>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -389,6 +391,7 @@
+ 	if (window_.width == 0)
+ 		LOG(SwStatsCpu, Error) << "Calling startFrame() without setWindow()";
+ 
++	awbStats_ = {};
+ 	for (auto &s : stats_) {
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.yHistogram.fill(0);
+@@ -416,6 +419,10 @@
+ 		}
+ 
+ 		sharedStats_->sum_ >>= sumShift_;
++		sharedStats_->awbSum = awbStats_.sum_ >> sumShift_;
++		sharedStats_->awbSamples = std::accumulate(awbStats_.yHistogram.begin(),
++							   awbStats_.yHistogram.end(),
++							   uint64_t(0));
+ 	}
+ 
+ 	sharedStats_->valid = valid;
+@@ -572,7 +579,7 @@
+ 	window_.height &= ~(patternSize_.height - 1);
+ }
+ 
+-void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
++void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in, SwIspStats &stats)
+ {
+ 	const uint8_t *src = in.planes()[0].data();
+ 	const uint8_t *linePointers[3];
+@@ -589,7 +596,7 @@
+ 		/* linePointers[0] is not used by any stats0_ functions */
+ 		linePointers[1] = src;
+ 		linePointers[2] = src + stride_;
+-		(this->*stats0_)(linePointers, stats_[0]);
++		(this->*stats0_)(linePointers, stats);
+ 		src += stride_ * 2;
+ 	}
+ }
+@@ -611,7 +618,13 @@
+ 
+ 	bench_.startFrame();
+ 	startFrame(frame);
+-	(this->*processFrame_)(input);
++	(this->*processFrame_)(input, stats_[0]);
++	if (!awbWindow_.isNull()) {
++		const Rectangle exposureWindow = window_;
++		setWindow(awbWindow_);
++		(this->*processFrame_)(input, awbStats_);
++		window_ = exposureWindow;
++	}
+ 	finishFrame(frame, bufferId);
+ 	bench_.finishFrame();
+ }
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -66,6 +66,7 @@
+ 	static int getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &config);
+ 	int initBayerShaders(PixelFormat inputFormat, PixelFormat outputFormat);
+ 	int getShaderVariableLocations();
++	float outputScale() const;
+ 	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
+ 	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
+ 
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -345,6 +345,14 @@
+ 	 */
+ 	stats_->setWindow(window_);
+ 
++	/*
++	 * The output is a scaled view of the Bayer frame, independent of the
++	 * preview resolution. Sample a fixed central area for white balance.
++	 */
++	const Size visible = (outputSize_ / outputScale()).boundedTo(inputCfg.size);
++	const Size awbSize = (visible / 10.0f).expandedTo(inputConfig_.patternSize);
++	stats_->setAwbWindow(awbSize.centeredTo(Point(visible.width / 2, visible.height / 2)));
++
+ 	inputBufferCount_ = inputCfg.bufferCount;
+ 	outputBufferCount_ = outputCfg.bufferCount;
+ 
+@@ -389,6 +397,12 @@
+ {
+ 	const PixelFormatInfo &info = PixelFormatInfo::info(inputFormat);
+ 	return info.stride(size.width, 0, 256);
++}
++
++float DebayerEGL::outputScale() const
++{
++	return std::max(static_cast<float>(outputSize_.width) / nativeOutputSize_.width,
++			static_cast<float>(outputSize_.height) / nativeOutputSize_.height);
+ }
+ 
+ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerParams &params)
+@@ -409,8 +423,7 @@
+ 	 * the input size. Keep the aspect ratio and prefer cropping over black
+ 	 * bars.
+ 	 */
+-	GLfloat scale = std::max((GLfloat)outputSize_.width / nativeOutputSize_.width,
+-				 (GLfloat)outputSize_.height / nativeOutputSize_.height);
++	GLfloat scale = outputScale();
+ 	GLfloat trans = -(1.0f - scale);
+ 	GLfloat projMatrix[] = {
+ 		scale, 0, 0, 0,
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -63,15 +63,20 @@
+ 	 * would be off if they were computed from the whole brightness range
+ 	 * rather than from the sensor range.
+ 	 */
+-	const uint64_t nPixels = std::accumulate(
+-		histogram.begin(), histogram.end(), uint64_t(0));
++	const uint64_t nPixels = stats->awbSamples ? stats->awbSamples :
++		std::accumulate(histogram.begin(), histogram.end(), uint64_t(0));
++	const RGB<uint64_t> &colourSums = stats->awbSamples ? stats->awbSum : stats->sum_;
+ 	const uint64_t offset = blackLevel * nPixels;
+ 	const uint64_t minValid = 1;
+ 	/*
+ 	 * Make sure the sums are at least minValid, while preventing unsigned
+ 	 * integer underflow.
+ 	 */
+-	const RGB<uint64_t> sum = stats->sum_.max(offset + minValid) - offset;
++	const RGB<uint64_t> sum = colourSums.max(offset + minValid) - offset;
++
++	/* A dark region carries no usable neutral reference. Keep the last gains. */
++	if (!nPixels || sum.g() < nPixels * 4)
++		return;
+ 
+ 	/*
+ 	 * Calculate red and blue gains for AWB.

@@ -1,0 +1,32 @@
+pkgname=xperia5-kamoso
+pkgver=26.08.3
+pkgrel=1
+pkgdesc='Kamoso with H.264 and AAC recording in MP4'
+arch=(aarch64)
+url=https://apps.kde.org/kamoso/
+license=(GPL-2.0-or-later)
+depends=(kamoso gst-plugins-bad)
+makedepends=(cmake extra-cmake-modules git ninja pkgconf)
+source=("kamoso::git+https://invent.kde.org/multimedia/kamoso.git#tag=v${pkgver}"
+        kamoso-mp4-recording.patch org.kde.kamoso.xperia5.desktop)
+sha256sums=('SKIP'
+            '0e8faa74be5fed7a00db6bff8d71a0a2c99af3d1bd944a41c3d07434c57de5a0'
+            'b20ea13a04d795066525d31af607707a289462b516f36267ab85fd50dddf22c1')
+
+prepare() {
+    git -C kamoso apply "$srcdir/kamoso-mp4-recording.patch"
+}
+
+build() {
+    cmake -S kamoso -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_DOC=OFF
+    cmake --build build --target kamoso --parallel 14
+}
+
+package() {
+    install -Dm755 build/bin/kamoso "$pkgdir/usr/libexec/xperia5-kamoso/kamoso"
+    install -Dm644 org.kde.kamoso.xperia5.desktop \
+        "$pkgdir/usr/share/applications/org.kde.kamoso.xperia5.desktop"
+    install -Dm644 kamoso/LICENSES/GPL-2.0-or-later.txt \
+        "$pkgdir/usr/share/licenses/$pkgname/GPL-2.0-or-later.txt"
+}

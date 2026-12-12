@@ -1,0 +1,71 @@
+libcamera: software_isp: recover startup highlights from retained sensor gain
+
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -61,11 +61,21 @@
+  */
+ static constexpr float kExpMaxStep = 0.15;
+ 
++/*
++ * The sensor may retain a gain from a previous stream. Correct a large
++ * positive brightness error faster during the first few statistics updates.
++ */
++static constexpr uint32_t kStartupFrames = 48;
++static constexpr float kStartupOverexposureError = 0.6f;
++static constexpr float kStartupProportionalGain = 0.16f;
++static constexpr float kStartupMaxStep = 0.30f;
++
+ Agc::Agc()
+ {
+ }
+ 
+-void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV)
++void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext,
++			 double exposureMSV, bool startup)
+ {
+ 	int32_t &exposure = frameContext.sensor.exposure;
+ 	double &again = frameContext.sensor.gain;
+@@ -80,8 +90,11 @@
+ 	 * determines the direction: positive error means too dark (increase),
+ 	 * negative means too bright (decrease).
+ 	 */
+-	float step = std::clamp(static_cast<float>(error) * kExpProportionalGain,
+-				-kExpMaxStep, kExpMaxStep);
++	const bool recoverHighlights = startup && error < -kStartupOverexposureError;
++	const float proportional = recoverHighlights ? kStartupProportionalGain : kExpProportionalGain;
++	const float maxStep = recoverHighlights ? kStartupMaxStep : kExpMaxStep;
++	const float step = std::clamp(static_cast<float>(error) * proportional,
++				     -maxStep, maxStep);
+ 	float factor = 1.0f + step;
+ 
+ 	if (factor > 1.0f) {
+@@ -125,7 +138,7 @@
+ }
+ 
+ void Agc::process(IPAContext &context,
+-		  [[maybe_unused]] const uint32_t frame,
++		  const uint32_t frame,
+ 		  IPAFrameContext &frameContext,
+ 		  const SwIspStats *stats,
+ 		  ControlList &metadata)
+@@ -189,7 +202,7 @@
+ 	}
+ 
+ 	float exposureMSV = (denom == 0 ? 0 : static_cast<float>(num) / denom);
+-	updateExposure(context, frameContext, exposureMSV);
++	updateExposure(context, frameContext, exposureMSV, frame < kStartupFrames);
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Agc, "Agc")
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -25,7 +25,8 @@
+ 		     ControlList &metadata) override;
+ 
+ private:
+-	void updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV);
++	void updateExposure(IPAContext &context, IPAFrameContext &frameContext,
++			    double exposureMSV, bool startup);
+ };
+ 
+ } /* namespace ipa::soft::algorithms */

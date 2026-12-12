@@ -1,0 +1,317 @@
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index c40a0c7..ae9b754 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -17,6 +17,7 @@
+ #include <optional>
+ #include <queue>
+ #include <set>
++#include <sstream>
+ #include <stdint.h>
+ #include <string.h>
+ #include <string>
+@@ -395,6 +396,8 @@ private:
+ 	void processPhaseObservation(double phase);
+ 	void processTeleFocus(const TelePdaf::Result &observation);
+ 	bool moveTeleFocus(int position);
++	void confirmMainFocus(double detail);
++	bool moveMainFocus(int position);
+ 
+ 	struct PhaseFrame {
+ 		uint64_t timestamp;
+@@ -405,6 +408,18 @@ private:
+ 	struct ImageFrame {
+ 		uint64_t timestamp;
+ 		std::optional<TelePdaf::Image> tele;
++		std::optional<double> mainDetail;
++	};
++
++	struct MainFocusCheck {
++		int candidate = 0;
++		std::vector<int> positions;
++		std::vector<double> detail;
++		std::array<double, 3> samples{};
++		unsigned int index = 0;
++		unsigned int count = 0;
++		double phase = 0;
++		std::optional<bool> verified;
+ 	};
+ 
+ 	struct TeleFocusSearch {
+@@ -434,6 +449,8 @@ private:
+ 	std::unique_ptr<Imx563Pdaf> imx563Pdaf_;
+ 	std::unique_ptr<TelePdaf> telePdaf_;
+ 	unsigned int teleStride_ = 0;
++	unsigned int mainStride_ = 0;
++	std::optional<MainFocusCheck> mainFocusCheck_;
+ 	double teleBrightness_ = 0;
+ 	double teleTexture_ = 0;
+ 	TeleFocusSearch teleFocus_;
+@@ -1077,6 +1094,7 @@ void SimpleCameraData::releasePhaseCapture()
+ 	LOG(SimplePipeline, Info)
+ 		<< "CSI-2 phase matches: " << phasePairs_ << ", max skew "
+ 		<< phaseMaxSkew_ << " ns";
++	mainFocusCheck_.reset();
+ 	phaseStarted_ = false;
+ 	phaseSize_ = 0;
+ 	phasePairs_ = 0;
+@@ -1092,9 +1110,52 @@ void SimpleCameraData::releasePhaseCapture()
+ void SimpleCameraData::configurePhaseInput(const V4L2DeviceFormat &format)
+ {
+ 	const BayerFormat bayer = BayerFormat::fromV4L2PixelFormat(format.fourcc);
+-	teleStride_ = telePdaf_ && bayer.bitDepth == 10 &&
+-		      bayer.packing == BayerFormat::Packing::CSI2 &&
+-		      format.size == Size(4032, 3024) ? format.planes[0].bpl : 0;
++	const unsigned int stride = bayer.bitDepth == 10 &&
++				    bayer.packing == BayerFormat::Packing::CSI2 &&
++				    format.size == Size(4032, 3024) ? format.planes[0].bpl : 0;
++	teleStride_ = telePdaf_ ? stride : 0;
++	mainStride_ = imx563Pdaf_ ? stride : 0;
++}
++
++/* Measure detail over the same central part of the image as the phase data. */
++static std::optional<double> mainFocusDetail(Span<const uint8_t> raw,
++					     unsigned int stride)
++{
++	if (stride < 5040 || raw.size() < size_t{ stride } * 3024)
++		return {};
++
++	/*
++	 * Average Bayer tile samples before scoring detail in both directions.
++	 * Evaluating single raw pixels can make the sampled grid look sharper
++	 * when the printed edges move relative to it during lens travel.
++	 */
++	const auto sample = [raw, stride](unsigned int x, unsigned int y) {
++		const uint8_t *r0 = raw.data() + size_t{ stride } * 4 * y + 5 * x;
++		const uint8_t *r1 = r0 + stride;
++		const uint8_t *r2 = r1 + stride;
++		const uint8_t *r3 = r2 + stride;
++		return r0[0] + r0[3] + r1[1] + r1[2] + r2[1] + r2[2] + r3[0] + r3[3];
++	};
++
++	unsigned int count = 0;
++	unsigned int light = 0;
++	unsigned int fine = 0;
++	unsigned int coarse = 0;
++	for (unsigned int y = 337; y < 419; ++y) {
++		for (unsigned int x = 430; x < 578; ++x) {
++			const int center = sample(x, y);
++			light += center;
++			fine += std::abs(2 * center - sample(x - 1, y) - sample(x + 1, y));
++			fine += std::abs(2 * center - sample(x, y - 1) - sample(x, y + 1));
++			coarse += std::abs(2 * center - sample(x - 5, y) - sample(x + 5, y));
++			coarse += std::abs(2 * center - sample(x, y - 5) - sample(x, y + 5));
++			++count;
++		}
++	}
++
++	if (light < 8 * 18 * count || coarse < 8 * 2 * count)
++		return {};
++	return static_cast<double>(fine) / coarse;
+ }
+ 
+ void SimpleCameraData::startPhaseCapture(FrameBuffer *image)
+@@ -1115,15 +1176,18 @@ void SimpleCameraData::startPhaseCapture(FrameBuffer *image)
+ 		}
+ 	}
+ 
+-	ImageFrame frame{ image->metadata().timestamp, {} };
+-	if (teleStride_ && afState_ == controls::AfStateScanning && !afSettlingFrames_) {
++	ImageFrame frame{ image->metadata().timestamp, {}, {} };
++	if ((teleStride_ || (mainStride_ && mainFocusCheck_)) && afState_ == controls::AfStateScanning &&
++	    !afSettlingFrames_) {
+ 		MappedFrameBuffer mapping(image, MappedFrameBuffer::MapFlag::Read);
+ 		if (mapping.isValid() && image->metadata().planes().size() == 1 &&
+ 		    image->metadata().planes()[0].bytesused <= mapping.planes()[0].size()) {
+ 			DmaSyncer sync(image->planes()[0].fd, DmaSyncer::SyncType::Read);
+-			frame.tele = TelePdaf::sampleImage(
+-				mapping.planes()[0].first(image->metadata().planes()[0].bytesused),
+-				teleStride_);
++			const auto raw = mapping.planes()[0].first(image->metadata().planes()[0].bytesused);
++			if (teleStride_)
++				frame.tele = TelePdaf::sampleImage(raw, teleStride_);
++			else
++				frame.mainDetail = mainFocusDetail(raw, mainStride_);
+ 		}
+ 	}
+ 	imageFrames_.push_back(std::move(frame));
+@@ -1145,7 +1209,7 @@ void SimpleCameraData::phaseBufferReady(FrameBuffer *buffer)
+ 				const auto data = mapping.planes()[0].first(phaseSize_);
+ 				if (telePdaf_)
+ 					frame.tele.assign(data.begin(), data.end());
+-				else if (imx563Pdaf_)
++				else if (imx563Pdaf_ && !mainFocusCheck_)
+ 					frame.displacement = imx563Pdaf_->observe(data);
+ 			}
+ 		}
+@@ -1171,17 +1235,28 @@ void SimpleCameraData::matchPhaseFrames()
+ 			PhaseFrame &phaseFrame = phaseFrames_.front();
+ 			if (phaseAf_ && afState_ == controls::AfStateScanning &&
+ 			    image >= afStartedAt_) {
+-				if (afSettlingFrames_)
+-					--afSettlingFrames_;
+-				else if (telePdaf_ && imageFrame.tele && !phaseFrame.tele.empty()) {
++				if (afSettlingFrames_) {
++					if (--afSettlingFrames_ == 0 && mainFocusCheck_ &&
++					    mainFocusCheck_->verified.has_value()) {
++						afState_ = *mainFocusCheck_->verified
++								   ? controls::AfStateFocused : controls::AfStateFailed;
++						mainFocusCheck_.reset();
++					}
++				} else if (telePdaf_ && imageFrame.tele && !phaseFrame.tele.empty()) {
+ 					teleBrightness_ = imageFrame.tele->brightness;
+ 					teleTexture_ = imageFrame.tele->texture;
+ 					const auto sample = telePdaf_->addPair(std::move(*imageFrame.tele),
+ 									      std::move(phaseFrame.tele));
+ 					if (sample)
+ 						processTeleFocus(*sample);
+-				} else if (phaseFrame.displacement)
+-					processPhaseObservation(*phaseFrame.displacement);
++				} else if (imx563Pdaf_) {
++					if (mainFocusCheck_) {
++						if (imageFrame.mainDetail)
++							confirmMainFocus(*imageFrame.mainDetail);
++					} else if (phaseFrame.displacement) {
++						processPhaseObservation(*phaseFrame.displacement);
++					}
++				}
+ 			}
+ 			imageFrames_.pop_front();
+ 			phaseFrames_.pop_front();
+@@ -1200,10 +1275,13 @@ void SimpleCameraData::matchPhaseFrames()
+ void SimpleCameraData::processFocusControls(Request *request, uint64_t timestamp)
+ {
+ 	const auto trigger = request->controls().get(controls::AfTrigger);
+-	const uint64_t deadline = telePdaf_ ? 12'000'000'000ULL : 5'000'000'000ULL;
++	const uint64_t deadline = telePdaf_ ? 12'000'000'000ULL : 7'000'000'000ULL;
+ 	if (trigger == controls::AfTriggerCancel &&
+ 	    afState_ == controls::AfStateScanning) {
++		if (mainFocusCheck_)
++			moveMainFocus(mainFocusCheck_->candidate);
+ 		afState_ = controls::AfStateIdle;
++		mainFocusCheck_.reset();
+ 		if (telePdaf_)
+ 			telePdaf_->reset();
+ 	} else if (trigger == controls::AfTriggerStart &&
+@@ -1214,8 +1292,12 @@ void SimpleCameraData::processFocusControls(Request *request, uint64_t timestamp
+ 		afMoves_ = 0;
+ 		afObservations_ = 0;
+ 		afSampleCount_ = 0;
+-		if (imx563Pdaf_)
++		mainFocusCheck_.reset();
++		if (imx563Pdaf_) {
+ 			imx563Pdaf_->reset();
++			if (!mainStride_)
++				afState_ = controls::AfStateFailed;
++		}
+ 		if (telePdaf_) {
+ 			telePdaf_->reset();
+ 			teleFocus_ = {};
+@@ -1231,6 +1313,12 @@ void SimpleCameraData::processFocusControls(Request *request, uint64_t timestamp
+ 				<< "Telephoto autofocus timed out with brightness " << teleBrightness_
+ 				<< ", texture " << teleTexture_ << ", " << afMoves_ << " lens moves";
+ 			telePdaf_->reset();
++		} else if (mainFocusCheck_) {
++			LOG(SimplePipeline, Info)
++				<< "IMX563 optical verification timed out at sample "
++				<< mainFocusCheck_->index;
++			moveMainFocus(mainFocusCheck_->candidate);
++			mainFocusCheck_.reset();
+ 		} else {
+ 			LOG(SimplePipeline, Info)
+ 				<< "IMX563 phase autofocus timed out after " << afObservations_
+@@ -1262,27 +1350,89 @@ void SimpleCameraData::processPhaseObservation(double phase)
+ 	}
+ 
+ 	/* Characterised for the Xperia 5 IMX563 module and its VCM. */
++	const ControlInfo &travel = lens->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
+ 	if (std::abs(phase) <= 0.42) {
+-		afState_ = controls::AfStateFocused;
+-		LOG(SimplePipeline, Info)
+-			<< "IMX563 phase focus position " << *actual << " residual " << phase;
++		constexpr int probeStep = 24;
++		const int lower = travel.min().get<int32_t>();
++		const int upper = travel.max().get<int32_t>();
++		mainFocusCheck_.emplace();
++		mainFocusCheck_->candidate = *actual;
++		for (int i = -4; i <= 4; ++i) {
++			const int position = std::clamp(*actual + i * probeStep, lower, upper);
++			auto &positions = mainFocusCheck_->positions;
++			if (positions.empty() || positions.back() != position)
++				positions.push_back(position);
++		}
++		mainFocusCheck_->phase = phase;
++		moveMainFocus(mainFocusCheck_->positions.front());
+ 		return;
+ 	}
+ 
+ 	const int delta = std::clamp<int>(std::lround(-phase * 76), -145, 145);
+-	const ControlInfo &travel = lens->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
+ 	const int next = std::clamp(*actual + delta, travel.min().get<int32_t>(),
+ 				    travel.max().get<int32_t>());
+-	if (afMoves_ == 6 || next == *actual || lens->setFocusPosition(next) < 0) {
++	if (afMoves_ == 6 || next == *actual) {
+ 		afState_ = controls::AfStateFailed;
+ 		return;
+ 	}
++	if (!moveMainFocus(next))
++		return;
+ 
+ 	LOG(SimplePipeline, Info)
+ 		<< "IMX563 phase " << phase << " moves lens from " << *actual << " to " << next;
++}
++
++bool SimpleCameraData::moveMainFocus(int position)
++{
++	if (sensor_->focusLens()->setFocusPosition(position) < 0) {
++		afState_ = controls::AfStateFailed;
++		return false;
++	}
++
+ 	++afMoves_;
+ 	afSettlingFrames_ = 5;
+ 	imx563Pdaf_->reset();
++	return true;
++}
++
++void SimpleCameraData::confirmMainFocus(double detail)
++{
++	auto &check = *mainFocusCheck_;
++	check.samples[check.count++] = detail;
++	if (check.count != check.samples.size())
++		return;
++
++	std::sort(check.samples.begin(), check.samples.end());
++	check.detail.push_back(check.samples[1]);
++	check.count = 0;
++	if (++check.index < check.positions.size()) {
++		moveMainFocus(check.positions[check.index]);
++		return;
++	}
++
++	/*
++	 * Refine the PDAF estimate only in its immediate neighbourhood.
++	 * Both ends of the sampled range must be softer than the maximum,
++	 * and a maximum on the scan boundary leaves the result unconfirmed.
++	 */
++	const auto best = std::max_element(check.detail.begin(), check.detail.end());
++	const size_t index = best - check.detail.begin();
++	const bool confirmed = index > 0 && index + 1 < check.detail.size() &&
++			       *best > 1.025 * std::max(check.detail.front(), check.detail.back()) &&
++			       *best > *(best - 1) && *best > *(best + 1);
++	const int target = confirmed ? check.positions[index] : check.candidate;
++	if (!moveMainFocus(target))
++		return;
++
++	check.verified = confirmed;
++	std::ostringstream trace;
++	for (size_t i = 0; i < check.detail.size(); ++i)
++		trace << " " << check.positions[i] << "=" << check.detail[i];
++
++	LOG(SimplePipeline, Info)
++		<< "IMX563 phase optical verification at " << check.candidate
++		<< ", residual " << check.phase << ", local detail" << trace.str()
++		<< ", result " << (confirmed ? "verified at " : "unconfirmed at ") << target;
+ }
+ 
+ bool SimpleCameraData::moveTeleFocus(int target)

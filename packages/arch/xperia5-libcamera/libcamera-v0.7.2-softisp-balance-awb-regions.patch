@@ -1,0 +1,73 @@
+libcamera: software_isp: combine scene and central white-balance estimates
+
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -7,7 +7,10 @@
+ 
+ #include "awb.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <numeric>
++#include <optional>
+ #include <stdint.h>
+ 
+ #include <libcamera/base/log.h>
+@@ -63,31 +66,36 @@
+ 	 * would be off if they were computed from the whole brightness range
+ 	 * rather than from the sensor range.
+ 	 */
+-	const uint64_t nPixels = stats->awbSamples ? stats->awbSamples :
+-		std::accumulate(histogram.begin(), histogram.end(), uint64_t(0));
+-	const RGB<uint64_t> &colourSums = stats->awbSamples ? stats->awbSum : stats->sum_;
+-	const uint64_t offset = blackLevel * nPixels;
+-	const uint64_t minValid = 1;
+-	/*
+-	 * Make sure the sums are at least minValid, while preventing unsigned
+-	 * integer underflow.
+-	 */
+-	const RGB<uint64_t> sum = colourSums.max(offset + minValid) - offset;
++	const auto estimateGains = [blackLevel](const RGB<uint64_t> &sums,
++					       uint64_t samples) -> std::optional<RGB<float>> {
++		if (!samples)
++			return {};
++		const uint64_t offset = blackLevel * samples;
++		const RGB<uint64_t> sum = sums.max(offset + 1) - offset;
++		if (sum.g() < samples * 4)
++			return {};
++		/* The floor above prevents division by zero. */
++		return RGB<float>{ {
++			std::min(4.0f, static_cast<float>(sum.g()) / sum.r()),
++			1.0f,
++			std::min(4.0f, static_cast<float>(sum.g()) / sum.b()),
++		} };
++	};
+ 
+-	/* A dark region carries no usable neutral reference. Keep the last gains. */
+-	if (!nPixels || sum.g() < nPixels * 4)
++	const uint64_t nPixels = std::accumulate(histogram.begin(), histogram.end(), uint64_t(0));
++	const auto scene = estimateGains(stats->sum_, nPixels);
++	const auto center = estimateGains(stats->awbSum, stats->awbSamples);
++	if (!scene && !center)
+ 		return;
+ 
+-	/*
+-	 * Calculate red and blue gains for AWB.
+-	 * Clamp max gain at 4.0, this also avoids 0 division.
+-	 */
+ 	auto &gains = context.activeState.awb.gains;
+-	gains = { {
+-		sum.r() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.r(),
+-		1.0,
+-		sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b(),
+-	} };
++	if (scene && center) {
++		/* Average gains in log space so neither region dominates by scale. */
++		gains = { { std::sqrt(scene->r() * center->r()), 1.0f,
++			    std::sqrt(scene->b() * center->b()) } };
++	} else {
++		gains = scene ? *scene : *center;
++	}
+ 
+ 	RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
+ 	context.activeState.awb.temperatureK = estimateCCT(rgbGains);

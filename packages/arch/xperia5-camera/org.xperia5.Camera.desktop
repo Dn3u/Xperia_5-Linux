@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Xperia Camera
+Name[zh_CN]=Xperia 相机
+Comment=Take photos and record video
+Comment[zh_CN]=拍照与录像
+Icon=camera-photo
+Exec=xperia5-camera
+Terminal=false
+Categories=AudioVideo;Photography;

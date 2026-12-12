@@ -1,0 +1,32 @@
+pkgname=xperia5-modemmanager-netlink-fix
+pkgver=1.24.2
+pkgrel=1
+pkgdesc='ModemManager test binary with the upstream netlink completion fix'
+arch=(aarch64)
+url='https://github.com/linux-mobile-broadband/ModemManager'
+license=('GPL-2.0-or-later')
+depends=('modemmanager=1.24.2' 'libmm-glib=1.24.2' libqmi libmbim libqrtr-glib libgudev polkit systemd-libs)
+makedepends=(meson ninja pkgconf glib2-devel libxslt systemd patch patchelf)
+source=("modemmanager-$pkgver.tar.gz::https://codeload.github.com/linux-mobile-broadband/ModemManager/tar.gz/refs/tags/$pkgver"
+        '9317cbc4-netlink-completion.patch')
+sha256sums=('fbc75adcc0d7b0565f256e7ff4e8872b0a37c4413ff576665f7470932d9c1b68'
+            'a729364c5bb45c5fb96d7b425ffbebd7989c219350a1db6492ce6384fd550c1c')
+
+prepare() {
+    cd "ModemManager-$pkgver"
+    patch -Np1 -i "$srcdir/9317cbc4-netlink-completion.patch"
+}
+
+build() {
+    arch-meson "ModemManager-$pkgver" build \
+        -Dpolkit=permissive -Dintrospection=false -Dvapi=false \
+        -Dgtk_doc=false -Dtests=false -Dexamples=false -Dman=false \
+        -Dbash_completion=false
+    ninja -C build -j14 src/ModemManager
+}
+
+package() {
+    install -Dm755 build/src/ModemManager \
+        "$pkgdir/usr/lib/xperia5-modemmanager-netlink-fix/ModemManager"
+    patchelf --remove-rpath "$pkgdir/usr/lib/xperia5-modemmanager-netlink-fix/ModemManager"
+}

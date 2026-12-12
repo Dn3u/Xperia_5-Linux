@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Connect the CallAudio session interface to Xperia 5 voice controls."""
+
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+from gi.repository import Gio, GLib
+
+
+NAME = "org.mobian_project.CallAudio"
+PATH = "/org/mobian_project/CallAudio"
+OUTPUT = "Voice Call Output"
+CAPTURE = "Voice Call Capture Switch"
+VOLUME = "Voice Call Playback Volume"
+EARPIECE_LEVEL = 0
+SPEAKER_LEVEL = 4
+PROPERTIES = ("AudioMode", "SpeakerState", "MicState")
+HOST_VOICE_PCM = Path("/proc/asound/X5/pcm18p/sub0/status")
+INTERFACE = Gio.DBusNodeInfo.new_for_xml(f"""
+<node>
+  <interface name="{NAME}">
+    <method name="SelectMode">
+      <arg name="mode" type="u" direction="in"/>
+      <arg name="success" type="b" direction="out"/>
+    </method>
+    <method name="EnableSpeaker">
+      <arg name="enabled" type="b" direction="in"/>
+      <arg name="success" type="b" direction="out"/>
+    </method>
+    <method name="MuteMic">
+      <arg name="muted" type="b" direction="in"/>
+      <arg name="success" type="b" direction="out"/>
+    </method>
+    <property name="AudioMode" type="u" access="read"/>
+    <property name="SpeakerState" type="u" access="read"/>
+    <property name="MicState" type="u" access="read"/>
+  </interface>
+</node>
+""").interfaces[0]
+
+
+def mixer(action, control, *values):
+    result = subprocess.run(
+        ["/usr/bin/amixer", "-c", "X5", action, f"name={control}", *values],
+        capture_output=True, text=True, check=True, timeout=3,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    match = re.search(r"(?m)^  : values=(\d+|on|off)$", result.stdout)
+    if not match:
+        raise ValueError(f"Unexpected readback from {control}")
+    if match[1] in ("on", "off"):
+        return int(match[1] == "on")
+    return int(match[1])
+
+
+def set_control(control, value, expected):
+    if mixer("cset", control, str(value)) != expected:
+        raise ValueError(f"Unexpected setting for {control}")
+
+
+def set_speaker_level(level):
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            set_control(VOLUME, level, level)
+            return
+        except subprocess.CalledProcessError as error:
+            # The headset voice path has no speaker calibration. q6voiced
+            # can only load it after reopening the paired built-in streams.
+            if "No data available" not in error.stderr or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+
+def apply_output(speaker, level):
+    if speaker:
+        set_control(OUTPUT, "Speaker", 1)
+        set_speaker_level(level)
+    else:
+        set_control(VOLUME, level, level)
+        set_control(OUTPUT, "Earpiece", 0)
+
+
+class CallAudio:
+    def __init__(self):
+        self.mode = 0
+        self.levels = {0: EARPIECE_LEVEL, 1: SPEAKER_LEVEL}
+        self.usb_route = None
+
+    def set_mode(self, mode):
+        self.mode = mode
+        if mode == 0:
+            if self.usb_route is not None:
+                self.usb_route.send_signal(signal.SIGTERM)
+        elif self.usb_route is None and HOST_VOICE_PCM.exists():
+            try:
+                self.usb_route = Gio.Subprocess.new(
+                    ["/usr/libexec/xperia5-voice-pipewire", "--watch-usb"],
+                    Gio.SubprocessFlags.NONE,
+                )
+                self.usb_route.wait_async(None, self.usb_route_exited)
+            except GLib.Error as error:
+                print(f"USB call audio: {error}", file=sys.stderr, flush=True)
+
+    def usb_route_exited(self, process, result):
+        process.wait_finish(result)
+        if self.usb_route is process:
+            self.usb_route = None
+
+    def select_output(self, speaker):
+        previous = mixer("cget", OUTPUT)
+        if previous == speaker:
+            return
+
+        level = mixer("cget", VOLUME)
+        try:
+            apply_output(speaker, self.levels[speaker])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            apply_output(previous, level)
+            raise
+        self.levels[previous] = level
+
+    def state(self, property_name):
+        if property_name == "AudioMode":
+            return self.mode
+        control = OUTPUT if property_name == "SpeakerState" else CAPTURE
+        try:
+            return mixer("cget", control)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 255
+
+    def get_property(self, connection, sender, path, interface, name):
+        return GLib.Variant("u", self.state(name))
+
+    def on_method(self, connection, sender, path, interface, method, params, invocation):
+        before = {name: self.state(name) for name in PROPERTIES}
+        value, = params.unpack()
+        success = False
+        try:
+            if method == "EnableSpeaker":
+                self.select_output(value)
+                success = True
+            elif method == "MuteMic":
+                success = mixer("cset", CAPTURE, "off" if value else "on") == (not value)
+            elif method == "SelectMode" and value in (0, 1):
+                if value == 0:
+                    self.select_output(False)
+                    success = mixer("cset", CAPTURE, "on") == 1
+                else:
+                    if self.mode == 0:
+                        self.select_output(False)
+                    success = before["MicState"] != 255
+                if success:
+                    self.set_mode(value)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"{method}: {error}", file=sys.stderr, flush=True)
+
+        after = {name: self.state(name) for name in PROPERTIES}
+        changes = {name: GLib.Variant("u", after[name])
+                   for name in PROPERTIES if after[name] != before[name]}
+        if changes:
+            connection.emit_signal(None, PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                                   GLib.Variant("(sa{sv}as)", (NAME, changes, [])))
+        invocation.return_value(GLib.Variant("(b)", (success,)))
+
+
+def main():
+    state = CallAudio()
+    if 255 in (state.state("SpeakerState"), state.state("MicState")):
+        os.execv("/usr/bin/callaudiod", ["/usr/bin/callaudiod"])
+    loop = GLib.MainLoop()
+
+    def register(connection, name):
+        connection.register_object(PATH, INTERFACE, state.on_method, state.get_property, None)
+
+    owner = Gio.bus_own_name(Gio.BusType.SESSION, NAME, Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
+                             register, None, lambda *_: loop.quit())
+    try:
+        loop.run()
+    finally:
+        state.set_mode(0)
+        Gio.bus_unown_name(owner)
+
+
+if __name__ == "__main__":
+    main()

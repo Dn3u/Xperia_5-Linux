@@ -1,0 +1,45 @@
+libcamera: simple: keep native stream orientation by default on Bahamut
+
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -36,6 +36,7 @@
+ #include <libcamera/control_ids.h>
+ #include <libcamera/geometry.h>
+ #include <libcamera/pixel_format.h>
++#include <libcamera/property_ids.h>
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/camera.h"
+@@ -2258,6 +2258,32 @@
+ 	std::unique_ptr<CameraConfiguration> config =
+ 		std::make_unique<SimpleCameraConfiguration>(camera, data);
+ 
++	/*
++	 * Preserve Bahamut's native readout by default so applications can
++	 * render the mounting rotation once using the camera property.
++	 * An explicit orientation request can still select sensor flips.
++	 */
++	static const bool bahamut = [] {
++		File compatible("/sys/firmware/devicetree/base/compatible");
++		std::array<uint8_t, 256> bytes;
++		if (!compatible.open(File::OpenModeFlag::ReadOnly))
++			return false;
++		const ssize_t length = compatible.read(bytes);
++		if (length <= 0)
++			return false;
++		const std::string ids(reinterpret_cast<const char *>(bytes.data()), length);
++		for (const auto &id : utils::split(ids, std::string(1, '\0'))) {
++			if (id == "sony,bahamut-generic")
++				return true;
++		}
++		return false;
++	}();
++	if (bahamut) {
++		const auto rotation = camera->properties().get(properties::Rotation);
++		if (rotation)
++			config->orientation = orientationFromRotation(*rotation);
++	}
++
+ 	if (roles.empty())
+ 		return config;
+ 

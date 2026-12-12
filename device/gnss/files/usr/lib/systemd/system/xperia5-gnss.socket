@@ -1,0 +1,11 @@
+[Unit]
+Description=Xperia 5 GNSS NMEA socket
+
+[Socket]
+ListenStream=/run/xperia5-gnss.sock
+SocketUser=geoclue
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

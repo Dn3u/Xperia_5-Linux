@@ -1,0 +1,53 @@
+pkgname=spacebar
+pkgver=6.8.3
+pkgrel=2
+pkgdesc='KDE SMS and MMS application for ModemManager'
+arch=(aarch64 x86_64)
+url='https://invent.kde.org/plasma-mobile/spacebar'
+license=(GPL-2.0-or-later LGPL-2.0-or-later)
+depends=(c-ares curl futuresql kconfig kcontacts kcoreaddons kcrash kdbusaddons
+         ki18n kio kirigami kirigami-addons knotifications kpeople kwindowsystem
+         libphonenumber modemmanager modemmanager-qt qcoro qt6-5compat qt6-base
+         qt6-declarative)
+makedepends=(cmake extra-cmake-modules gettext ninja pkgconf)
+source=("https://download.kde.org/stable/plasma/$pkgver/$pkgname-$pkgver.tar.xz")
+sha256sums=('668707888be2ea845ea400a53b68ce6d9e8f3a368937c5def6eb66bebdf628d4')
+
+build() {
+    cmake -S "$pkgname-$pkgver" -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=None \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DQT_MAJOR_VERSION=6 \
+        -DBUILD_TESTING=OFF
+    cmake --build build --parallel 14
+}
+
+package() {
+    local services="$pkgdir/usr/share/dbus-1/services"
+    local units="$pkgdir/usr/lib/systemd/user"
+    local executable=/usr/lib/libexec/spacebar-daemon
+
+    DESTDIR="$pkgdir" cmake --install build
+    rm "$pkgdir/usr/bin/spacebar-fakeserver"
+    rm "$pkgdir/etc/xdg/autostart/org.kde.spacebar.daemon.desktop"
+    test -x "$pkgdir$executable"
+    install -d "$services" "$units/graphical-session.target.wants"
+    cat >"$units/kde-spacebar-daemon.service" <<EOF
+[Unit]
+Description=KDE Spacebar messaging daemon
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.kde.spacebar.Daemon
+ExecStart=$executable
+EOF
+    ln -s ../kde-spacebar-daemon.service \
+        "$units/graphical-session.target.wants/kde-spacebar-daemon.service"
+    cat >"$services/org.kde.spacebar.Daemon.service" <<EOF
+[D-BUS Service]
+Name=org.kde.spacebar.Daemon
+Exec=$executable
+SystemdService=kde-spacebar-daemon.service
+EOF
+}

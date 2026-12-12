@@ -1,0 +1,23 @@
+pkgname=81voltd
+pkgver=1.2.0
+pkgrel=1
+pkgdesc='Qualcomm IMS data connection service for ModemManager'
+arch=(aarch64)
+url='https://gitlab.postmarketos.org/modem/81voltd'
+license=('GPL-2.0-or-later')
+depends=(glib2 libmm-glib libqmi qrtr-git)
+makedepends=(meson ninja pkgconf)
+source=("$pkgname-$pkgver.tar.gz::$url/-/archive/v$pkgver/$pkgname-v$pkgver.tar.gz")
+sha256sums=('bb0e9774463fb4964067bf70f10cc316afc1c8ed163ff7969b3fd3ae3dc2e937')
+
+build() {
+    arch-meson "$pkgname-v$pkgver" build
+    meson compile -C build
+}
+
+package() {
+    meson install --no-rebuild -C build --destdir "$pkgdir"
+    # Arch uses systemd for this service.
+    rm -f "$pkgdir/etc/init.d/81voltd"
+    rmdir "$pkgdir/etc/init.d" "$pkgdir/etc"
+}

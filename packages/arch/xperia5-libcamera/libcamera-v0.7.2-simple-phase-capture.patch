@@ -1,0 +1,267 @@
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index e26f438..78aeb2b 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <algorithm>
++#include <deque>
+ #include <iterator>
+ #include <list>
+ #include <map>
+@@ -22,8 +23,10 @@
+ #include <vector>
+ 
+ #include <linux/media-bus-format.h>
++#include <linux/videodev2.h>
+ 
+ #include <libcamera/base/log.h>
++#include <libcamera/base/utils.h>
+ 
+ #include <libcamera/camera.h>
+ #include <libcamera/color_space.h>
+@@ -292,6 +295,9 @@ public:
+ 			 Transform transform = Transform::Identity);
+ 	void imageBufferReady(FrameBuffer *buffer);
+ 	void clearIncompleteRequests();
++	int preparePhaseCapture();
++	void stopPhaseCapture();
++	void releasePhaseCapture();
+ 
+ 	unsigned int streamIndex(const Stream *stream) const
+ 	{
+@@ -372,6 +378,20 @@ private:
+ 	void ispStatsReady(uint32_t frame, uint32_t bufferId);
+ 	void metadataReady(uint32_t frame, const ControlList &metadata);
+ 	void setSensorControls(const ControlList &sensorControls);
++	void startPhaseCapture(uint64_t timestamp);
++	void phaseBufferReady(FrameBuffer *buffer);
++	void matchPhaseFrames();
++
++	static constexpr unsigned int kPhaseBufferCount = 4;
++	MediaLink *phaseLink_ = nullptr;
++	std::unique_ptr<V4L2VideoDevice> phaseVideo_;
++	std::vector<std::unique_ptr<FrameBuffer>> phaseBuffers_;
++	std::deque<uint64_t> phaseTimestamps_;
++	std::deque<uint64_t> imageTimestamps_;
++	bool phaseStarted_ = false;
++	unsigned int phaseSize_ = 0;
++	unsigned int phasePairs_ = 0;
++	uint64_t phaseMaxSkew_ = 0;
+ };
+ 
+ class SimpleCameraConfiguration : public CameraConfiguration
+@@ -875,6 +895,179 @@ int SimpleCameraData::setupFormats(V4L2SubdeviceFormat *format,
+ 	return 0;
+ }
+ 
++int SimpleCameraData::preparePhaseCapture()
++{
++	if (!utils::secure_getenv("LIBCAMERA_SIMPLE_XPERIA5_PHASE") ||
++	    !sensor_->focusLens() || entities_.back().entity->name() != "msm_vfe0_video0")
++		return 0;
++
++	/*
++	 * The Xperia 5 CAMSS driver exposes an alternate RDI for the
++	 * sensor's CSI-2 metadata. Use it only in this opt-in experiment
++	 * until there is a consumer for the captured payload.
++	 */
++	auto csid = std::find_if(entities_.begin(), entities_.end(), [](const Entity &e) {
++		return e.entity->name() == "msm_csid0";
++	});
++	if (csid == entities_.end() || !csid->source)
++		return 0;
++
++	const MediaPad *source = csid->entity->getPadByIndex(2);
++	if (!source)
++		return 0;
++
++	for (MediaLink *link : source->links()) {
++		MediaEntity *rdi = link->sink()->entity();
++		if (rdi->name() != "msm_vfe0_rdi1")
++			continue;
++
++		const MediaPad *rdiSource = rdi->getPadByIndex(1);
++		if (!rdiSource || rdiSource->links().size() != 1)
++			return -EINVAL;
++		MediaEntity *capture = rdiSource->links().front()->sink()->entity();
++		auto video = std::make_unique<V4L2VideoDevice>(capture);
++		int ret = video->open();
++		if (ret < 0)
++			return ret;
++		if (!video->caps().isMetaCapture())
++			return 0;
++
++		if (link->flags() & MEDIA_LNK_FL_ENABLED)
++			return -EBUSY;
++		ret = link->setEnabled(true);
++		if (ret < 0)
++			return ret;
++		phaseLink_ = link;
++		phaseVideo_ = std::move(video);
++
++		V4L2SubdeviceFormat format{};
++		auto active = V4L2Subdevice::ActiveFormat;
++		V4L2Subdevice *csidSubdev = pipe()->subdev(csid->entity);
++		ret = csidSubdev->getFormat(csid->source->index(), &format, active);
++		if (!ret)
++			ret = csidSubdev->setFormat(source->index(), &format, active);
++		if (ret < 0)
++			return ret;
++
++		auto rdiSubdev = std::make_unique<V4L2Subdevice>(rdi);
++		ret = rdiSubdev->open();
++		if (!ret)
++			ret = rdiSubdev->setFormat(link->sink()->index(), &format, active);
++		if (ret < 0)
++			return ret;
++
++		V4L2DeviceFormat meta{};
++		meta.fourcc = V4L2PixelFormat(V4L2_META_FMT_GENERIC_8);
++		ret = phaseVideo_->setFormat(&meta);
++		if (ret < 0)
++			return ret;
++		const auto &plane = meta.planes[0];
++		if (meta.fourcc != V4L2PixelFormat(V4L2_META_FMT_GENERIC_8) ||
++		    meta.planesCount != 1 || !meta.size.height || !plane.bpl ||
++		    uint64_t{ plane.bpl } * meta.size.height != plane.size)
++			return -EINVAL;
++
++		phaseSize_ = plane.size;
++		LOG(SimplePipeline, Info) << "CSI-2 phase metadata " << meta;
++		return phaseVideo_->allocateBuffers(kPhaseBufferCount, &phaseBuffers_);
++	}
++
++	return 0;
++}
++
++void SimpleCameraData::stopPhaseCapture()
++{
++	if (!phaseVideo_)
++		return;
++
++	phaseVideo_->bufferReady.disconnect(this, &SimpleCameraData::phaseBufferReady);
++	phaseVideo_->streamOff();
++}
++
++void SimpleCameraData::releasePhaseCapture()
++{
++	if (!phaseVideo_)
++		return;
++
++	phaseVideo_.reset();
++	phaseBuffers_.clear();
++	int ret = phaseLink_->setEnabled(false);
++	if (ret < 0)
++		LOG(SimplePipeline, Warning) << "Cannot release CSI-2 phase link: " << ret;
++	phaseLink_ = nullptr;
++
++	LOG(SimplePipeline, Info)
++		<< "CSI-2 phase matches: " << phasePairs_ << ", max skew "
++		<< phaseMaxSkew_ << " ns";
++	phaseStarted_ = false;
++	phaseSize_ = 0;
++	phasePairs_ = 0;
++	phaseMaxSkew_ = 0;
++	phaseTimestamps_.clear();
++	imageTimestamps_.clear();
++}
++
++void SimpleCameraData::startPhaseCapture(uint64_t timestamp)
++{
++	if (!phaseStarted_) {
++		phaseStarted_ = true;
++		phaseVideo_->bufferReady.connect(this, &SimpleCameraData::phaseBufferReady);
++		/* The auxiliary RDI shares the already streaming image path. */
++		for (const auto &buffer : phaseBuffers_) {
++			if (phaseVideo_->queueBuffer(buffer.get()) < 0) {
++				stopPhaseCapture();
++				return;
++			}
++		}
++		if (phaseVideo_->streamOn() < 0) {
++			stopPhaseCapture();
++			return;
++		}
++	}
++
++	imageTimestamps_.push_back(timestamp);
++	matchPhaseFrames();
++}
++
++void SimpleCameraData::phaseBufferReady(FrameBuffer *buffer)
++{
++	const FrameMetadata &meta = buffer->metadata();
++	if (meta.status == FrameMetadata::FrameCancelled)
++		return;
++	if (meta.status == FrameMetadata::FrameSuccess &&
++	    meta.planes().size() == 1 && meta.planes()[0].bytesused == phaseSize_) {
++		phaseTimestamps_.push_back(meta.timestamp);
++		matchPhaseFrames();
++	}
++	phaseVideo_->queueBuffer(buffer);
++}
++
++void SimpleCameraData::matchPhaseFrames()
++{
++	constexpr uint64_t maxSkew = 8'000'000;
++	constexpr size_t maxPending = 8;
++
++	while (!imageTimestamps_.empty() && !phaseTimestamps_.empty()) {
++		const uint64_t image = imageTimestamps_.front();
++		const uint64_t phase = phaseTimestamps_.front();
++		const uint64_t skew = std::max(image, phase) - std::min(image, phase);
++		if (skew <= maxSkew) {
++			++phasePairs_;
++			phaseMaxSkew_ = std::max(phaseMaxSkew_, skew);
++			imageTimestamps_.pop_front();
++			phaseTimestamps_.pop_front();
++		} else if (image < phase) {
++			imageTimestamps_.pop_front();
++		} else {
++			phaseTimestamps_.pop_front();
++		}
++	}
++	if (imageTimestamps_.size() > maxPending)
++		imageTimestamps_.pop_front();
++	if (phaseTimestamps_.size() > maxPending)
++		phaseTimestamps_.pop_front();
++}
++
+ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ {
+ 	SimplePipelineHandler *pipe = SimpleCameraData::pipe();
+@@ -927,6 +1120,9 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 	 * \todo The sensor timestamp should be better estimated by connecting
+ 	 * to the V4L2Device::frameStart signal if the platform provides it.
+ 	 */
++	if (phaseVideo_)
++		startPhaseCapture(buffer->metadata().timestamp);
++
+ 	Request *request = buffer->request();
+ 
+ 	if (useConversion_ && !conversionQueue_.empty()) {
+@@ -1664,6 +1860,12 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 
+ 	video->bufferReady.connect(data, &SimpleCameraData::imageBufferReady);
+ 
++	ret = data->preparePhaseCapture();
++	if (ret < 0) {
++		LOG(SimplePipeline, Warning) << "Cannot prepare CSI-2 phase capture: " << ret;
++		data->releasePhaseCapture();
++	}
++
+ 	data->delayedCtrls_->reset();
+ 	if (frameStartEmitter) {
+ 		ret = frameStartEmitter->setFrameStartEnabled(true);
+@@ -1722,7 +1924,9 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 			data->swIsp_->stop();
+ 	}
+ 
++	data->stopPhaseCapture();
+ 	video->streamOff();
++	data->releasePhaseCapture();
+ 	video->releaseBuffers();
+ 
+ 	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);

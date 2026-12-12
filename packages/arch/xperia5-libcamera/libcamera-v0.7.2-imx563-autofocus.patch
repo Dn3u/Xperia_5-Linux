@@ -1,0 +1,442 @@
+diff --git a/include/libcamera/internal/camera_lens.h b/include/libcamera/internal/camera_lens.h
+index f347c5e..d3c73b6 100644
+--- a/include/libcamera/internal/camera_lens.h
++++ b/include/libcamera/internal/camera_lens.h
+@@ -7,6 +7,7 @@
+ #pragma once
+ 
+ #include <memory>
++#include <optional>
+ #include <stdint.h>
+ #include <string>
+ 
+@@ -28,6 +29,7 @@ public:
+ 
+ 	int init();
+ 	int setFocusPosition(int32_t position);
++	std::optional<int32_t> focusPosition();
+ 
+ 	const std::string &model() const { return model_; }
+ 
+diff --git a/src/libcamera/camera_lens.cpp b/src/libcamera/camera_lens.cpp
+index ccc2a6a..0f9fd3f 100644
+--- a/src/libcamera/camera_lens.cpp
++++ b/src/libcamera/camera_lens.cpp
+@@ -95,6 +95,20 @@ int CameraLens::setFocusPosition(int32_t position)
+ 	return 0;
+ }
+ 
++/**
++ * \brief Read the lens position in the units of the V4L2 actuator control
++ * \return The position, or no value if the lens couldn't report it
++ */
++std::optional<int32_t> CameraLens::focusPosition()
++{
++	const uint32_t id[] = { V4L2_CID_FOCUS_ABSOLUTE };
++	const ControlList values = subdev_->getControls(id);
++	if (!values.contains(id[0]))
++		return {};
++
++	return values.get(id[0]).get<int32_t>();
++}
++
+ int CameraLens::validateLensDriver()
+ {
+ 	int ret = 0;
+diff --git a/src/libcamera/pipeline/simple/imx563_pdaf.cpp b/src/libcamera/pipeline/simple/imx563_pdaf.cpp
+new file mode 100644
+index 0000000..a3e3598
+--- /dev/null
++++ b/src/libcamera/pipeline/simple/imx563_pdaf.cpp
+@@ -0,0 +1,117 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++
++#include "imx563_pdaf.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++
++namespace libcamera {
++
++namespace {
++
++constexpr int stride = 5040;
++constexpr int phaseRows = 756;
++constexpr int embeddedRows = 2;
++constexpr int phaseColumns = 2016;
++constexpr int width = 152;
++constexpr int height = 84;
++constexpr int maxShift = 7;
++
++using Grid = std::array<std::array<int16_t, width - 4>, height>;
++
++int sample(Span<const uint8_t> data, int row, int pair, int aperture)
++{
++	/* Two adjacent packed CSI-2 RAW10 samples form an aperture pair. */
++	const int pixel = pair * 2 + aperture;
++	const int group = (row + embeddedRows) * stride + pixel / 4 * 5;
++	const int lane = pixel % 4;
++	return (data[group + lane] << 2) | ((data[group + 4] >> (lane * 2)) & 3);
++}
++
++struct Correlation {
++	double coefficient;
++	double texture;
++};
++
++Correlation correlate(const Grid &left, const Grid &right, int dx, int dy)
++{
++	double a = 0, b = 0, aa = 0, bb = 0, ab = 0;
++	unsigned int count = 0;
++
++	for (int y = 9; y < height - 9; y += 2) {
++		for (int x = 9; x < width - 13; x += 2) {
++			const int l = left[y][x];
++			const int r = right[y + dy][x + dx];
++			a += l;
++			b += r;
++			aa += l * l;
++			bb += r * r;
++			ab += l * r;
++			count++;
++		}
++	}
++
++	const double varA = aa - a * a / count;
++	const double varB = bb - b * b / count;
++	if (varA <= 0 || varB <= 0)
++		return {};
++
++	return { (ab - a * b / count) / std::sqrt(varA * varB),
++		 std::sqrt(std::min(varA, varB) / count) };
++}
++
++} /* namespace */
++
++std::optional<double> imx563PhaseDisplacement(Span<const uint8_t> payload)
++{
++	if (payload.size() != stride * (phaseRows + embeddedRows))
++		return {};
++
++	const int x0 = (phaseColumns - width) / 2;
++	const int y0 = (phaseRows - height) / 2;
++	Grid left, right;
++	for (int y = 0; y < height; y++) {
++		for (int x = 0; x < width - 4; x++) {
++			const int column = x0 + x;
++			const int row = y0 + y;
++			left[y][x] = sample(payload, row, column + 4, 0) -
++				     sample(payload, row, column, 0);
++			right[y][x] = sample(payload, row, column + 4, 1) -
++				      sample(payload, row, column, 1);
++		}
++	}
++
++	std::array<Correlation, maxShift * 2 + 1> horizontal, vertical;
++	for (int shift = -maxShift; shift <= maxShift; shift++) {
++		horizontal[shift + maxShift] = correlate(left, right, shift, 0);
++		vertical[shift + maxShift] = correlate(left, right, 0, shift);
++	}
++
++	auto best = std::max_element(horizontal.begin(), horizontal.end(),
++				     [](const Correlation &a, const Correlation &b) {
++					     return a.coefficient < b.coefficient;
++				     });
++	const int dm = best - horizontal.begin() - maxShift;
++	if (std::abs(dm) == maxShift || best->coefficient < 0.55 || best->texture < 1.0)
++		return {};
++
++	for (int shift = -maxShift; shift <= maxShift; shift++) {
++		if (std::abs(shift - dm) > 1 &&
++		    best->coefficient - horizontal[shift + maxShift].coefficient < 0.035)
++			return {};
++		if (std::abs(shift) + std::abs(dm) > 1 &&
++		    best->coefficient - vertical[shift + maxShift].coefficient < 0.035)
++			return {};
++	}
++
++	const double before = (best - 1)->coefficient;
++	const double after = (best + 1)->coefficient;
++	const double curvature = before + after - 2 * best->coefficient;
++	if (curvature >= -1e-6)
++		return {};
++
++	return dm + std::clamp(0.5 * (before - after) / curvature, -0.5, 0.5);
++}
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/simple/imx563_pdaf.h b/src/libcamera/pipeline/simple/imx563_pdaf.h
+new file mode 100644
+index 0000000..248abfb
+--- /dev/null
++++ b/src/libcamera/pipeline/simple/imx563_pdaf.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#pragma once
++
++#include <optional>
++#include <stdint.h>
++
++#include <libcamera/base/span.h>
++
++namespace libcamera {
++
++std::optional<double> imx563PhaseDisplacement(Span<const uint8_t> payload);
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/simple/meson.build b/src/libcamera/pipeline/simple/meson.build
+index dda3de9..be8fe2d 100644
+--- a/src/libcamera/pipeline/simple/meson.build
++++ b/src/libcamera/pipeline/simple/meson.build
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ libcamera_internal_sources += files([
++    'imx563_pdaf.cpp',
+     'simple.cpp',
+ ])
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 78aeb2b..b23f870 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -7,6 +7,8 @@
+  */
+ 
+ #include <algorithm>
++#include <array>
++#include <cmath>
+ #include <deque>
+ #include <iterator>
+ #include <list>
+@@ -37,13 +39,16 @@
+ 
+ #include "libcamera/internal/camera.h"
+ #include "libcamera/internal/camera_manager.h"
++#include "libcamera/internal/camera_lens.h"
+ #include "libcamera/internal/camera_sensor.h"
+ #include "libcamera/internal/camera_sensor_properties.h"
+ #include "libcamera/internal/converter.h"
+ #include "libcamera/internal/delayed_controls.h"
++#include "libcamera/internal/dma_buf_allocator.h"
+ #include "libcamera/internal/device_enumerator.h"
+ #include "libcamera/internal/formats.h"
+ #include "libcamera/internal/global_configuration.h"
++#include "libcamera/internal/mapped_framebuffer.h"
+ #include "libcamera/internal/media_device.h"
+ #include "libcamera/internal/pipeline_handler.h"
+ #include "libcamera/internal/request.h"
+@@ -51,6 +56,8 @@
+ #include "libcamera/internal/v4l2_subdevice.h"
+ #include "libcamera/internal/v4l2_videodevice.h"
+ 
++#include "imx563_pdaf.h"
++
+ namespace libcamera {
+ 
+ LOG_DEFINE_CATEGORY(SimplePipeline)
+@@ -381,17 +388,32 @@ private:
+ 	void startPhaseCapture(uint64_t timestamp);
+ 	void phaseBufferReady(FrameBuffer *buffer);
+ 	void matchPhaseFrames();
++	void processFocusControls(Request *request, uint64_t timestamp);
++	void processPhaseObservation(double phase);
++
++	struct PhaseFrame {
++		uint64_t timestamp;
++		std::optional<double> displacement;
++	};
+ 
+ 	static constexpr unsigned int kPhaseBufferCount = 4;
+ 	MediaLink *phaseLink_ = nullptr;
+ 	std::unique_ptr<V4L2VideoDevice> phaseVideo_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> phaseBuffers_;
+-	std::deque<uint64_t> phaseTimestamps_;
++	std::deque<PhaseFrame> phaseFrames_;
+ 	std::deque<uint64_t> imageTimestamps_;
+ 	bool phaseStarted_ = false;
+ 	unsigned int phaseSize_ = 0;
+ 	unsigned int phasePairs_ = 0;
+ 	uint64_t phaseMaxSkew_ = 0;
++	bool phaseAf_ = false;
++	int32_t afState_ = controls::AfStateIdle;
++	uint64_t afStartedAt_ = 0;
++	unsigned int afSettlingFrames_ = 0;
++	unsigned int afMoves_ = 0;
++	unsigned int afObservations_ = 0;
++	unsigned int afSampleCount_ = 0;
++	std::array<double, 3> afSamples_{};
+ };
+ 
+ class SimpleCameraConfiguration : public CameraConfiguration
+@@ -652,6 +674,17 @@ int SimpleCameraData::init()
+ 	video_ = pipe->video(entities_.back().entity);
+ 	ASSERT(video_);
+ 
++	phaseAf_ = utils::secure_getenv("LIBCAMERA_SIMPLE_XPERIA5_PHASE") &&
++		   sensor_->model() == "imx563" && sensor_->focusLens() &&
++		   entities_.back().entity->name() == "msm_vfe0_video0";
++	if (phaseAf_) {
++		ControlInfoMap::Map controlsMap(controlInfo_.begin(), controlInfo_.end());
++		const ControlValue autoMode[] = { int32_t{ controls::AfModeAuto } };
++		controlsMap.emplace(&controls::AfMode, ControlInfo(autoMode));
++		controlsMap.emplace(&controls::AfTrigger, ControlInfo(controls::AfTriggerValues));
++		controlInfo_ = ControlInfoMap(std::move(controlsMap), controls::controls);
++	}
++
+ 	/*
+ 	 * Setup links first as some subdev drivers take active links into
+ 	 * account to propagate TRY formats. Such is life :-(
+@@ -986,6 +1019,7 @@ void SimpleCameraData::stopPhaseCapture()
+ 
+ void SimpleCameraData::releasePhaseCapture()
+ {
++	afState_ = controls::AfStateIdle;
+ 	if (!phaseVideo_)
+ 		return;
+ 
+@@ -1003,7 +1037,7 @@ void SimpleCameraData::releasePhaseCapture()
+ 	phaseSize_ = 0;
+ 	phasePairs_ = 0;
+ 	phaseMaxSkew_ = 0;
+-	phaseTimestamps_.clear();
++	phaseFrames_.clear();
+ 	imageTimestamps_.clear();
+ }
+ 
+@@ -1036,7 +1070,16 @@ void SimpleCameraData::phaseBufferReady(FrameBuffer *buffer)
+ 		return;
+ 	if (meta.status == FrameMetadata::FrameSuccess &&
+ 	    meta.planes().size() == 1 && meta.planes()[0].bytesused == phaseSize_) {
+-		phaseTimestamps_.push_back(meta.timestamp);
++		std::optional<double> displacement;
++		if (phaseAf_ && afState_ == controls::AfStateScanning) {
++			MappedFrameBuffer mapping(buffer, MappedFrameBuffer::MapFlag::Read);
++			if (mapping.isValid()) {
++				DmaSyncer sync(buffer->planes()[0].fd, DmaSyncer::SyncType::Read);
++				displacement = imx563PhaseDisplacement(
++					mapping.planes()[0].first(phaseSize_));
++			}
++		}
++		phaseFrames_.push_back({ meta.timestamp, displacement });
+ 		matchPhaseFrames();
+ 	}
+ 	phaseVideo_->queueBuffer(buffer);
+@@ -1047,25 +1090,101 @@ void SimpleCameraData::matchPhaseFrames()
+ 	constexpr uint64_t maxSkew = 8'000'000;
+ 	constexpr size_t maxPending = 8;
+ 
+-	while (!imageTimestamps_.empty() && !phaseTimestamps_.empty()) {
++	while (!imageTimestamps_.empty() && !phaseFrames_.empty()) {
+ 		const uint64_t image = imageTimestamps_.front();
+-		const uint64_t phase = phaseTimestamps_.front();
++		const PhaseFrame phaseFrame = phaseFrames_.front();
++		const uint64_t phase = phaseFrame.timestamp;
+ 		const uint64_t skew = std::max(image, phase) - std::min(image, phase);
+ 		if (skew <= maxSkew) {
+ 			++phasePairs_;
+ 			phaseMaxSkew_ = std::max(phaseMaxSkew_, skew);
+ 			imageTimestamps_.pop_front();
+-			phaseTimestamps_.pop_front();
++			phaseFrames_.pop_front();
++			if (phaseAf_ && afState_ == controls::AfStateScanning &&
++			    image >= afStartedAt_) {
++				if (afSettlingFrames_)
++					--afSettlingFrames_;
++				else if (phaseFrame.displacement)
++					processPhaseObservation(*phaseFrame.displacement);
++			}
+ 		} else if (image < phase) {
+ 			imageTimestamps_.pop_front();
+ 		} else {
+-			phaseTimestamps_.pop_front();
++			phaseFrames_.pop_front();
+ 		}
+ 	}
+ 	if (imageTimestamps_.size() > maxPending)
+ 		imageTimestamps_.pop_front();
+-	if (phaseTimestamps_.size() > maxPending)
+-		phaseTimestamps_.pop_front();
++	if (phaseFrames_.size() > maxPending)
++		phaseFrames_.pop_front();
++}
++
++void SimpleCameraData::processFocusControls(Request *request, uint64_t timestamp)
++{
++	const auto trigger = request->controls().get(controls::AfTrigger);
++	if (trigger == controls::AfTriggerCancel &&
++	    afState_ == controls::AfStateScanning) {
++		afState_ = controls::AfStateIdle;
++	} else if (trigger == controls::AfTriggerStart &&
++		   afState_ != controls::AfStateScanning) {
++		afState_ = controls::AfStateScanning;
++		afStartedAt_ = timestamp;
++		afSettlingFrames_ = 4;
++		afMoves_ = 0;
++		afObservations_ = 0;
++		afSampleCount_ = 0;
++	} else if (afState_ == controls::AfStateScanning &&
++		   timestamp > afStartedAt_ + 3'000'000'000ULL) {
++		afState_ = controls::AfStateFailed;
++		LOG(SimplePipeline, Info)
++			<< "IMX563 phase autofocus timed out after " << afObservations_
++			<< " accepted observations and " << afMoves_ << " lens moves";
++	}
++
++	request->_d()->metadata().set(controls::AfState, afState_);
++}
++
++void SimpleCameraData::processPhaseObservation(double phase)
++{
++	++afObservations_;
++	afSamples_[afSampleCount_++] = phase;
++	if (afSampleCount_ != afSamples_.size())
++		return;
++
++	afSampleCount_ = 0;
++	std::sort(afSamples_.begin(), afSamples_.end());
++	if (afSamples_.back() - afSamples_.front() > 0.9)
++		return;
++
++	phase = afSamples_[1];
++	CameraLens *lens = sensor_->focusLens();
++	const auto actual = lens->focusPosition();
++	if (!actual) {
++		afState_ = controls::AfStateFailed;
++		return;
++	}
++
++	/* Characterised for the Xperia 5 IMX563 module and its VCM. */
++	if (std::abs(phase) <= 0.42) {
++		afState_ = controls::AfStateFocused;
++		LOG(SimplePipeline, Info)
++			<< "IMX563 phase focus position " << *actual << " residual " << phase;
++		return;
++	}
++
++	const int delta = std::clamp<int>(std::lround(-phase * 76), -145, 145);
++	const ControlInfo &travel = lens->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
++	const int next = std::clamp(*actual + delta, travel.min().get<int32_t>(),
++				    travel.max().get<int32_t>());
++	if (afMoves_ == 6 || next == *actual || lens->setFocusPosition(next) < 0) {
++		afState_ = controls::AfStateFailed;
++		return;
++	}
++
++	LOG(SimplePipeline, Info)
++		<< "IMX563 phase " << phase << " moves lens from " << *actual << " to " << next;
++	++afMoves_;
++	afSettlingFrames_ = 5;
+ }
+ 
+ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+@@ -1135,6 +1254,9 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 		}
+ 	}
+ 
++	if (request && phaseAf_)
++		processFocusControls(request, buffer->metadata().timestamp);
++
+ 	if (request)
+ 		request->_d()->metadata().set(controls::SensorTimestamp,
+ 					      buffer->metadata().timestamp);

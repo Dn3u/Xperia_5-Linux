@@ -1,0 +1,217 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Keep charging policy in the charger and TCPM drivers.
+
+. /bin/offline-charge-led
+
+find_power_key() {
+    for event in /sys/class/input/event*; do
+        [ -r "$event/device/name" ] || continue
+        case "$(cat "$event/device/name")" in
+            pm8941_pwrkey) printf '/dev/input/%s\n' "${event##*/}"; return ;;
+        esac
+    done
+    return 1
+}
+
+rescue_power_key() {
+    key=$(find_power_key) || { say "Power key unavailable in rescue"; return; }
+    if /bin/wait-power-key "$key" short; then
+        say "Rescue: power key pressed, shutting down"
+        /bin/busybox sync
+        /bin/busybox poweroff -f
+    fi
+}
+
+power_on_source() {
+    mode=
+    for arg in $(cat /proc/cmdline); do
+        case "$arg" in
+            x5.offline_charge=0) return ;;
+            androidboot.mode=charger) mode=firmware-charger ;;
+            x5.firmware_power_key=1) mode=firmware-power-key ;;
+            x5.firmware_usb_reset=1) return ;;
+            androidboot.mode=recovery|androidboot.mode=fastboot) return ;;
+        esac
+    done
+    if [ -n "$mode" ]; then
+        printf '%s\n' "$mode"
+        return
+    fi
+    for source in /sys/bus/platform/drivers/qcom-pon/*/power_on_source; do
+        [ -r "$source" ] || continue
+        cat "$source"
+        return
+    done
+}
+
+charge_screen() {
+    capacity=$1
+    status=$2
+    case "$capacity" in
+        ''|*[!0-9]*) label='--'; capacity=0 ;;
+        *) label="$capacity%" ;;
+    esac
+    filled=$((capacity / 5))
+    printf '\033[2J\033[H\033[?25l\n\n\n  Charging while off\n\n  %s\n\n  [' "$label"
+    for i in $(seq 1 20); do
+        if [ "$i" -le "$filled" ]; then printf '='; else printf ' '; fi
+    done
+    printf ']\n\n  %s\n\n  Hold the power button to start Linux.\n' "$status"
+}
+
+offline_charge() (
+    key=$1
+    charger=/sys/class/power_supply/pm8150b-charger
+    battery=/sys/class/power_supply/pm8150b-battery
+    led=/sys/class/leds/rgb:status
+    # Blank through the panel backlight so new frames can still reach the
+    # command-mode display while its brightness is zero.
+    blank=/sys/class/backlight/bahamut-oled/bl_power
+    [ -w "$blank" ] || blank=/sys/class/graphics/fb0/blank
+    screen=/dev/tty1
+    activity=/run/x5-offline-charge-key
+    unplug_deadline=
+    bad_reads=0
+    color=
+    ticks=8
+    display_started=0
+    last_activity=0
+    last_screen=
+    listener_status=
+
+    say "Offline charging mode"
+    trap '[ ! -w "$blank" ] || printf "0\\n" >"$blank"; [ ! -w "$screen" ] ||
+        printf "\\033[2J\\033[H\\033[?25h" >"$screen"' EXIT
+    /bin/wait-power-key "$key" wait >"$activity" &
+    listener=$!
+    while kill -0 "$listener" 2>/dev/null; do
+        present=
+        if [ -r "$charger/present" ]; then
+            read -r present <"$charger/present" || present=
+        fi
+        now=$(uptime_seconds)
+        case "$present" in
+            1) unplug_deadline=; bad_reads=0 ;;
+            0)
+                unplug_deadline=${unplug_deadline:-$((now + 5))}
+                bad_reads=0
+                if [ -n "$color" ] && charge_led_off "$led"; then
+                    color=
+                fi
+                ;;
+            *) unplug_deadline=; bad_reads=$((bad_reads + 1)) ;;
+        esac
+
+        # Allow asynchronous charger probe and a transient drop during PD negotiation.
+        if [ "$bad_reads" -ge 15 ]; then
+            kill "$listener" 2>/dev/null || true
+            wait "$listener" 2>/dev/null || true
+            say "Charger presence unavailable"
+            break
+        fi
+        if [ -n "$unplug_deadline" ] && [ "$now" -ge "$unplug_deadline" ]; then
+            # Let a press that is already in progress reach the hold decision.
+            case "$(tail -n 1 "$activity")" in
+                press|held) ;;
+                *)
+                    kill "$listener" 2>/dev/null || true
+                    if wait "$listener" 2>/dev/null; then
+                        listener_status=0
+                        break
+                    fi
+                    [ ! -d "$led" ] || charge_led_off "$led"
+                    trap - EXIT
+                    say "Offline charging: power disconnected"
+                    /bin/busybox poweroff -f
+                    exit 2
+                    ;;
+            esac
+        fi
+
+        if [ "$present" = 1 ] && [ -r "$battery/capacity" ] && [ -d "$led" ] &&
+                read -r capacity <"$battery/capacity" &&
+                next_color=$(charge_led_color "$capacity") &&
+                [ "$next_color" != "$color" ] &&
+                charge_led_set "$led" "$next_color"; then
+            color=$next_color
+        fi
+        if [ "$display_started" = 0 ] && [ "$present" != 1 ]; then
+            # A short cold key press can start the kernel without a cable.
+            # Stay dark until there is actually a charger or the phone shuts off.
+            if [ "$ticks" -ne 0 ]; then
+                [ ! -w "$blank" ] || printf '4\n' >"$blank"
+                ticks=0
+            fi
+        elif [ -w "$screen" ]; then
+            wake_screen=0
+            presses=$(grep -c '^press$' "$activity" || true)
+            if [ "$display_started" = 0 ] || [ "$presses" != "$last_activity" ]; then
+                if [ "$ticks" -eq 0 ]; then
+                    wake_screen=1
+                    last_screen=
+                fi
+                if [ "$display_started" = 0 ]; then
+                    printf '\033[?25l' >"$screen"
+                    display_started=1
+                fi
+                ticks=8
+                last_activity=$presses
+            fi
+            if [ "$ticks" -gt 0 ]; then
+                capacity=$(cat "$battery/capacity" 2>/dev/null) || capacity=
+                status=$(cat "$battery/status" 2>/dev/null) || status='Connecting charger'
+                if [ "$capacity:$status" != "$last_screen" ]; then
+                    /bin/offline-charge-ui "$capacity" "$status" ||
+                        charge_screen "$capacity" "$status" >"$screen"
+                    last_screen="$capacity:$status"
+                fi
+                if [ "$wake_screen" = 1 ] && [ -w "$blank" ]; then
+                    printf '0\n' >"$blank"
+                fi
+                ticks=$((ticks - 1))
+                if [ "$ticks" -eq 0 ] && [ -w "$blank" ]; then
+                    printf '4\n' >"$blank"
+                fi
+            fi
+        fi
+        sleep 1
+    done
+
+    [ ! -d "$led" ] || charge_led_off "$led"
+    if [ "$listener_status" = 0 ] || wait "$listener"; then
+        say "Offline charging: power key held, starting Linux"
+        exit 0
+    fi
+    exit 2
+)
+
+early_power_policy() {
+    source=$(power_on_source)
+    case "$source" in
+        firmware-power-key)
+            say "Cold boot: Sony firmware validated the power key"
+            return
+            ;;
+        firmware-charger|power-key|charger|other) ;;
+        *) return ;;
+    esac
+    key=$(find_power_key) || { say "Power key unavailable in early boot"; return; }
+    # The same held key must start Linux with either type of power source.
+    /bin/wait-power-key "$key" initial
+    case $? in
+        0) say "Cold boot: power key held"; return ;;
+        1) ;;
+        *) say "Power key read failed in early boot"; return ;;
+    esac
+    case "$source" in
+        firmware-charger|charger)
+            offline_charge "$key" || rescue "Early charging or power-off failed"
+            ;;
+        *)
+            # A cable arriving after a key-start cannot change the boot source.
+            say "Cold boot: power key released before hold, powering off"
+            /bin/busybox poweroff -f
+            rescue "Early power-off failed"
+            ;;
+    esac
+}

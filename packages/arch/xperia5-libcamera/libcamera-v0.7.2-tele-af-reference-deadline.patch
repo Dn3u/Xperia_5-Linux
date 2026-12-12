@@ -1,0 +1,23 @@
+libcamera: simple: reserve time for telephoto focus verification
+
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1444,8 +1444,17 @@
+ 		beginFocusScan(timestamp, 4);
+ 	}
+ 
++	const uint64_t expires = afStartedAt_ + deadline;
+ 	if (afState_ == controls::AfStateScanning &&
+-	    afPauseState_ != controls::AfPauseStatePaused && timestamp > afStartedAt_ + deadline) {
++	    afPauseState_ != controls::AfPauseStatePaused &&
++	    teleFocus_.step == TeleFocusSearch::Step::Phase &&
++	    timestamp > expires - 1'800'000'000ULL && timestamp <= expires) {
++		/* Leave time for lens settling and fresh phase samples at the peak. */
++		teleFocus_.step = TeleFocusSearch::Step::VerifyReference;
++		moveTeleFocus(teleFocus_.best);
++	}
++	if (afState_ == controls::AfStateScanning &&
++	    afPauseState_ != controls::AfPauseStatePaused && timestamp > expires) {
+ 		afState_ = controls::AfStateFailed;
+ 		if (mainFocusCheck_) {
+ 			moveMainFocus(mainFocusCheck_->candidate);

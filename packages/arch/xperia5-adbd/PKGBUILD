@@ -1,0 +1,21 @@
+pkgname=xperia5-adbd
+pkgver=36.0.1
+pkgrel=4
+pkgdesc='Authenticated USB-only ADB daemon for Xperia 5 Linux'
+arch=(aarch64)
+url=https://github.com/happyme531/standalone-linux-adbd
+license=(Apache-2.0)
+depends=(glibc openssl bash coreutils util-linux systemd)
+options=(!strip !debug)
+source=(adbd xperia5-adbd-gadget xperia5-adbd.service LICENSE)
+sha256sums=('be8ca4c90765659a98e56f7056046872a4523138782036694c2d97a8f427bf00'
+            '7a68f8c84e02db281ac026fcd7223be19a2aaf4076b68caf6ff9e4a3f833a1e0'
+            '5ca7fe57661fcbb410bac410920be5fa24d49dd0d9bf7370570755fc76619c37'
+            'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30')
+
+package() {
+    install -Dm755 "$srcdir/adbd" "$pkgdir/usr/bin/adbd"
+    install -Dm755 "$srcdir/xperia5-adbd-gadget" "$pkgdir/usr/libexec/xperia5-adbd-gadget"
+    install -Dm644 "$srcdir/xperia5-adbd.service" "$pkgdir/usr/lib/systemd/system/xperia5-adbd.service"
+    install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

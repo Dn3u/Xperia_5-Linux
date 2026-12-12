@@ -1,0 +1,24 @@
+pkgname=xperia5-headers
+pkgver=6.18.64
+pkgrel=796.1
+arch=(aarch64)
+pkgdesc='Headers and build tools for the Xperia 5 Linux kernel'
+license=(GPL-2.0-only)
+depends=('xperia5-modules=6.18.64-796.1' gcc make binutils)
+options=(!strip !debug)
+source=(headers.tar.zst)
+_kernelrelease=6.18.64-Xperia5
+
+build() {
+    cd "$srcdir/headers"
+    cc -O2 -std=gnu11 -I scripts/include -o scripts/basic/fixdep scripts/basic/fixdep.c
+    cc -O2 -std=gnu11 -I scripts/include -o scripts/mod/modpost \
+        scripts/mod/{modpost,file2alias,sumversion,symsearch}.c
+}
+
+package() {
+    local builddir="$pkgdir/usr/lib/modules/$_kernelrelease/build"
+    install -d "$builddir" "$pkgdir/usr/src"
+    cp -a "$srcdir/headers/." "$builddir/"
+    ln -s "../lib/modules/$_kernelrelease/build" "$pkgdir/usr/src/xperia5-headers"
+}

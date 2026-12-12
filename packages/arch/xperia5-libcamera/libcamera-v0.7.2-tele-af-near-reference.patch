@@ -1,0 +1,36 @@
+libcamera: simple: verify telephoto focus at an already reached peak
+
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1625,6 +1625,7 @@
+ void SimpleCameraData::processTeleFocus(const TelePdaf::Result &observation)
+ {
+ 	using Step = TeleFocusSearch::Step;
++	constexpr int minimumFocusMove = 15;
+ 	constexpr std::array<int, 6> coarse{ 0, 192, 384, 576, 768, 1000 };
+ 	const auto actual = sensor_->focusLens()->focusPosition();
+ 	auto &search = teleFocus_;
+@@ -1676,8 +1677,13 @@
+ 			return;
+ 		search.bias = observation.phase;
+ 		search.bestDetail = observation.detail;
+-		search.step = Step::Phase;
+ 		LOG(SimplePipeline, Info) << "Telephoto phase reference established at " << *actual;
++		if (std::abs(search.initial - *actual) < minimumFocusMove) {
++			/* Verify with the next phase batch while the lens is at the peak. */
++			search.step = Step::VerifyReference;
++			return;
++		}
++		search.step = Step::Phase;
+ 		moveTeleFocus(search.initial);
+ 		return;
+ 	case Step::Phase:
+@@ -1728,7 +1734,7 @@
+ 	 * measured peak and require a new phase and detail observation.
+ 	 */
+ 	if (std::abs(error) <= 1.35 || search.measurements.size() >= 5 ||
+-	    std::abs(target - *actual) < 15) {
++	    std::abs(target - *actual) < minimumFocusMove) {
+ 		search.step = Step::VerifyReference;
+ 		moveTeleFocus(search.best);
+ 		return;

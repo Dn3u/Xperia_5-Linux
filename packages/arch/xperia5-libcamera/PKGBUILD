@@ -1,0 +1,360 @@
+# Xperia 5 build of the Arch Linux ARM libcamera 0.7.2-4 split package.
+# Maintainer: David Runge <dvzrv@archlinux.org>
+# Maintainer: Carl Smedstad <carsme@archlinux.org>
+
+# ALARM: Kevin Mihelich <kevin@archlinuxarm.org>
+#  - add make/depend on libpisp
+#  - set -D rpi-awb-nn=disabled - tensorflow-lite dependency
+
+pkgbase=libcamera
+pkgname=(
+  libcamera
+  libcamera-ipa
+  libcamera-tools
+  gst-plugin-libcamera
+  python-libcamera
+  libcamera-docs
+)
+pkgver=0.7.2
+pkgrel=4.23
+pkgdesc="A complex camera support library for Linux, Android, and ChromeOS"
+arch=(aarch64)
+url="https://libcamera.org/"
+_url=https://git.libcamera.org/libcamera/libcamera.git
+makedepends=(
+  cmake
+  doxygen
+  git
+  glib2
+  graphviz
+  gst-plugins-base
+  gtest
+  libdrm
+  libgcc
+  libjpeg-turbo
+  libstdc++
+  libpisp
+  libtiff
+  libyaml
+  libyuv
+  meson
+  pybind11
+  python-jinja
+  python-ply
+  python-pyyaml
+  python-sphinx
+  python-sphinx-book-theme
+  python-sphinxcontrib-doxylink
+  qt6-base
+  qt6-tools
+  sdl2
+  systemd
+  texlive-latexextra
+)
+_xperia_patches=(
+  libcamera-v0.7.2-simple-phase-capture.patch
+  libcamera-v0.7.2-imx563-autofocus.patch
+  libcamera-v0.7.2-s5k3m3-tele-autofocus.patch
+  libcamera-v0.7.2-imx563-phase-windows.patch
+  libcamera-v0.7.2-imx563-phase-averaging.patch
+  libcamera-v0.7.2-imx563-gain.patch
+  libcamera-v0.7.2-imx563-phase-peak.patch
+  libcamera-v0.7.2-imx563-optical-confirmation.patch
+  libcamera-v0.7.2-xperia5-standard-autofocus.patch
+  libcamera-v0.7.2-xperia5-af-scene-recovery.patch
+  libcamera-v0.7.2-xperia5-af-image-detail.patch
+  libcamera-v0.7.2-softisp-egl-stats-window.patch
+  libcamera-v0.7.2-tele-af-blurred-samples.patch
+  libcamera-v0.7.2-xperia5-native-stream-orientation.patch
+  libcamera-v0.7.2-tele-af-verify-reference.patch
+  libcamera-v0.7.2-tele-af-reference-deadline.patch
+  libcamera-v0.7.2-softisp-separate-awb-region.patch
+  libcamera-v0.7.2-softisp-balance-awb-regions.patch
+  libcamera-v0.7.2-softisp-center-metering.patch
+  libcamera-v0.7.2-softisp-startup-highlight-recovery.patch
+  libcamera-v0.7.2-softisp-reference-illuminants.patch
+  libcamera-v0.7.2-tele-af-near-reference.patch
+  libcamera-v0.7.2-tele-af-sweep-phase.patch
+  libcamera-v0.7.2-imx563-phase-reacquire.patch
+  libcamera-v0.7.2-s5k3m3-gain.patch
+  libcamera-v0.7.2-xperia5-manual-focus.patch
+  libcamera-v0.7.2-softisp-scaler-crop.patch
+  libcamera-v0.7.2-gst-camera-identity-and-orientation.patch
+  libcamera-v0.7.2-xperia5-fast-reacquire.patch
+  libcamera-v0.7.2-softisp-fast-scene-exposure.patch
+)
+source=(
+  "git+$_url#tag=v$pkgver"
+  "$pkgbase-fix-python3.14-macro-redefinition.patch"
+  "${_xperia_patches[@]}"
+)
+sha512sums=(
+  'a5656356617a01a7e8feb535380869d38b7c58139c7f99385af355629d3e1927bbd8847f7bec755c753c72f6b065df76de53c15f9af2e5901e83e7a144a2ddcd'
+  '8b54cbdf6ed767ae8d52a14480a4653f4f3a1c2187c4ccf7ceb65eaa60c819cce514122591d6e0c2dfc39d7482739f8fdd4090dbaf63701445510eefc88fb19f'
+  '6061ba110a708172de4471fb59a5834e1cd6d5d507763747e447f22c606cab9300af22890724eb88ad7beec965c4ab0d5633f7d2ecfb81de9dfd86e447490bfd'
+  '4463b2b9aa9bcc5d829e189ca541f485a0216c2bc2dc6955923caa0b77e12110a2c33afe63d3b8333fcc86bfdda000b2acc9d9101e004e8652d3145ec315ec8e'
+  '841e933c99e05c41a58eb699b4f18f49aaea667fc78b60c6bf8ec766dfa0fd042741afd4a7d3ffde90f8696a1fb46fb9e9c3cc09fdc9c07b7cb327bd2fde4d83'
+  '4bc902cbacc25b9b022c7886a2bec008a0fa8e30d84be1321838e410ea32faa9c8c2719006b990de9f84cd1a11ee2f80820ea155f6619d6d7ab329e38260497b'
+  '8681531166ecf78475e84e2593ea2aa579fd15c421fc166e3c64de55da22c5893daa288e55cd742697f490324b3c1fa91deb390c4b62a9bdc787d196060e14b9'
+  '4f1b6da7239be9b69a08540b15c17fc242ccb0b7f3734535d75b4fdbc88de6812cdaa6089e01fa5051d572e4c4c19fd7868561abeaff3da4975d332b72d8dbfb'
+  '38f356d9536826f837f45ed4b522eaf97ecc7c07a9716c12c395c7d52f48589add765bbb3cc91f4f019f862ae6365136778525c112e0a1dbc47bc241210fdf63'
+  '4659a305718ef70db132a585562579218e97b9a341ee027e3daed05616df668e892265bd5f1f4c8e5b81f5648073f9b1b70715d240bab0e80ba28ff93956929e'
+  '3920640a038fc83471128ba12943c39ac8b8395744beba4c8eef782ff3d8e2266bebef671b556919a6b9e302039468058584e2a4295a0f783e49ab1633e42ca4'
+  'b546a9a5bdd3f83377c58a3be5f51b93d4af9df47dd0b7f3819ec99bf79ddce2ab0904e612a072def4cec8533f5231ad4e22f8e9adb5c8c9b5ab316cd16cbb10'
+  '7065c25bc42deab220278740ce6fdf849b635575f084ec6e0f54555db7fef0d53e467d9f5e95e45b72970cd29adbc42e3e508241ff6e0d6b49c7e1d7f08a5f93'
+  '263c8acaf56b0b69b997fa50069a2c2c5870b6157fbb2894ff29d1c121254a424183fa3a1b1ff1f6818eea648c30e11274776ce095d00e7e4442cc86c9e86eb0'
+  'ca8305b5b5d91dd0ecb035daac92b8341a917c957d83bc874ad875458854efaff2747cdf9f42ddb893b92671493d3936aa5778e3f5cf47929582a87b127da416'
+  '0cdd576c8db159c118910ac0cff2a818030c1bc2f68642a1a9f8f7398851e98371c4325466b06586f404a748618d1634537fcb379e45dac1e81ffa613d91a684'
+  '848aa4cc0355cdc825cbaedb30a735b413b61494f0c3487b5782ee058acbec4e225c59c3bc63dfdea3e54f31c58e1fb4feb7d9f85c084a0721b52078f4e896f9'
+  '2c15a3ac9928dbbc3f13cf4f0349e299292e7fecca7044e7a4ad9321a57126a0267088a72f3c071bf3b962ab028f2b82bf1d7843d2e9319461e03f2f8b1e754a'
+  'b258cf1fae97177c063e1ad5e66ca994b98fa38292c88aabd55a38924062f5be7de5dd59e4efec902a8a42f88b34da651917e1a8ab8c3b0f8504672c85782e13'
+  '1437bc60ebdf0f059a040937e2921d31587da49b4ce4dea99c97726efab58c82c3407785904488ebe5b929418b0173701df27812bdf996d3712bb9e8c9ea595f'
+  '0e1ca0e8bf909b58fc9e2ed8a7c7a853215cf58dc86946135a9b0cc8fe05b939dc343f50622eb786af2af50bbe3fffcd75dd855df466469ed5d2711503618bf2'
+  'e741ae3b7a1bec613cc34d8c4c3d35bd30bb8005e44f678400d4b26db3213fd46d92488378bdf6e09cdf12d33ce785d18e20e310ed9a612ebc14874a374a7f5d'
+  '05a67564b068f4eb0084971605bb26afda55061784476834391d7ce82ae3df80194c996b9a1e4939b7a90b489bdd17d593d4f52f10273f277c78310696c2b877'
+  '8e2e97673c53fff948cefb68e61ad3860ccc3df5f773d95681b0f9c97bfc833bbccb8015458895f538c6215f04fae8fda006378880172ce7c8bc40300c658cfd'
+  '36071766c67b1a2745ac75325b1172d3d388760d1e490aa25a4526b65e73a42de4d5a8c637d9ff54c95d4e710a771ccc85ee71c06695f470c4d1fa02c06957aa'
+  '257379360fdfce7d746185dc815d2658b2aefb9509eaad213fb59f2bc7fa32d1a5445567366f48bf5e9d51ce145c3d833d30432e31b48536fb5c47b5062b0c8e'
+  '2f680b232c655d0f776abacfca4500065d677572fc798e8742639d8debf5e30ab6442710b3cbb8a89f80cc68c797866834ddad5290924d941ed245382513e84a'
+  'c53486268584ba79859ea7f46d0bc1b650164a9beebe9c9ee7975ca047aef39c88155b362d5f78a54036f69674445f66ec33646d5235ab5db23a828030c11866'
+  'a81c479f5ca05a55651a0a61fcc9933ee1f99682d9f7bc26a43fc494d571b8c41830444afbc10793ce5c4623cd1231a436b723748defea945d846282801765ea'
+  'c906c1d63ff8fbc57aff8d52a3b148d7405a42c89f5213692af5d5a5594047571a812b4ac9fff6a23f3e982149281c4dd54c062f5177e335be35e8a2e11c1374'
+  '957376255eed7bebc2206412897037b8f226bfaaebe58b7fb88da1609e63e2a8667f18a7ce9e776ad5d1bb412172f0eaed6098aa98665d4fcfced18c6401a6af'
+  '1809b429f956f117e7c0de596a9c0131f1eef95a1602df6de917b968dcd183e108cee6b9c42bbeab7ea0d446a892b0666d93aabb62b289bcd3a682cb648ed85f'
+)
+b2sums=(
+  '1dbd3f78f8d9a2484331798b18b871d7585b5928988e91d586366049d85e3f126e7cfc58494400e69feeec99a77894252d582f0d8f183508e5d1b8220e70f3d5'
+  '4a0e24feed22d32b83b0ec49c9a7616b77deb26cae82c17a38b54a81a0468e982852147bc2d5e3b611ba014ddbd7647acfe2e68591542420da73945ba1c0d6c2'
+  'f3a5ca113ec76bd327ea3830121a4934f7179c655aad0cd7b021ba883b62a9344ccf2a396710ef6ac319e90cc93b3d5dc7ed9bae94f64f2b71018644354b2956'
+  'b64e37b8aad5e02370026eadf2087f2d18090092683c18cc16df33fd0a6b0f8233e094b36bd59d4dc62f4b6f7e0bec670eb80471f6a90373485f734eb2b2cffb'
+  'b071f0d259eab90e53398789747a1744103a2b815c90e70e440bc5aea6ddbbfcef8de855ce7fa5bd986f0ac19f329c817568fc3abdd849ff9230f5ac386427f7'
+  '6d04f6f540fe2221516102728b6e8056dd4b8975861ea390c527ef8d960ef82061cb219851e8216f95f2ed0839128116205a40c5ca3ab5664a207cd13ac9acb1'
+  '81ace0dacea79236e128e3192bd21913f15007b56fb9293df16ed40d185071f541013304980732b71ed1a993d099588aab411188f6adbb06d130e3c5a7a9d1b4'
+  'df830201ed464514a0de562e824b4048bc53379f17358b82ce453c632c0911831dfbf990cabf4f7c2577a86cb341f8d85df775c542911477f39068e551155a4d'
+  'd3f52fa750d44fa6ba226b5b3068b2c410236cf0547bc3a09269eb1c84084660443886b765094bb154f6381514f6a03e2ac6b62e5b7ea24c0b8fcea980c755a4'
+  '439abd23824ad3f6dfc419a424cfc738f49d3183b3656991675549a3729da3514a40645656fb239b177b44b9677b7fb44c68975ea55487046b43efd706f9a3d1'
+  '928f97fb69faa284f2cb16c41961ec54d95d3120b10189cb3858ec1fcc185b2919f3923927a5c719db79de234bb7c81a61e527ef9739d9faad8ec6b26b4e64fd'
+  'eada2d68036a805b0cc0cfddfa236e82020974e9a148a38d401e2e78faf466e66f091dc27b2c66599232c530a9ed1571cfcc6aa6ebacbb86abc3afe41b4e143d'
+  'df821792520420162ba02b3261c791c87d332f51c037871f23ab72b2012b5fa51eedccf18b73c05273c3710aa8248e8d14716d8ac66326e7fc3e0315ce1db3c7'
+  '4dd162268d861086fe78d1b2ac71b4f56f7ffe5a0b92fa3070461d5651b0d770b3b1e3077df2b5f2b44e803365f0892a56432b91061a41e5962bdadaf99e58d1'
+  'e03c62fc9332d407496a0cec0d4125f9bcc62c2c963ebbb6bee55e5ecb5e9214e7c79a6c44a21f34f1e5b7e2d72388ab86cc37d4ca4d6593c62f7842af6d3aa3'
+  '477ec1c8bf0bd15ce824fdbae67e95f529279b73613f5192dc3f7e8ae6c920d35a2f89ea44b8446c7903f1dde7565e679eee45e2a0a1b82ea33e80f09d7cd5ad'
+  '719bcf29f3d9eb3c08c0c529dac72dfbb03321b202b04f4d5070f592a0901b5b2bf69c5669f4193301159bc488aeb52c2be40b90c911b16952246ae6291e2a10'
+  '434761225f313c4b66980eba113e0add6ba3a094d67fc592a58de28d8fc5b00da4e238ee7d97cbdaf3f294d05950e70bf1e8b4705ce6d2dfb8f34914276f39a7'
+  'dca21d841ceb2a98fbe1d1f19999c505f6f46c54341a3afa7832439f730aee34a60e29559b7ca8dc1f6df07ecf334d8246c382a8b5e152cb5cc19015009cb02f'
+  '3de943d1dd92bf45a43b2a5c80e690201a5a310c6dc97ac03d0d7808c84e1823e57438de958140395d2e699a4d296576f465f1c79a068c7f62b6f29f032f6cda'
+  '6cbd052c8f22093e2105445ee6bb71a89260272570af42cacf4f3413d7f9b7a4b56da84e59182736304884eac3d797f229d54b18f3a05a2baea65e097f500f6b'
+  '15e0da7dcf9354150a8a5a3b84c4b3165b40f0e5ee7e3721db6269065e5c38c8baf212e8964f84b035f79d7891f8dd06f52794fed2b1c6770f98b2625cf1f86d'
+  '0f7974fddb2048a822f432e14964caa789be1885c07aec3c79492f52bed2582047a1de499649f1e3521419acd66a77a0099c505ea07572e82fa54bc855583e14'
+  '459c9b65726079cf4ed4fdd7ef1ac9877e8512906f7899089c442490fe35ccfcd24d6b75c7b8c76e157987d503ca86ba86ed04ea3d69366e95c122dded8efef6'
+  'fc4f77d2b5d31d0c46db1ba9a42529341e072fc166fa26b751d8454e810d0cfca72e60cedd6b36c65f6dc0aa2c28ed10a9379eb145a444f6def705241cd7ecce'
+  'd14aa6a82fe0eff2aa29dda7faebfc3d2f495bef0d239e2354071e43e176b1637e02418584973f790424bf8da123244ca3aca6b59e1f849e43ce60e35f8b879c'
+  '21e83da9ab7f7da77a7e4c5c7d01411307d91d503e820e58b29014e97b252d788c7c9c976252624740d692f878e8b22b1e16464d4a81a9a26c6ae18c0fde52d3'
+  'ff02d28a878f29523dff0886b479f726ba034e4acbf55f75e9761a76f99d54f4056d5b6d7c67499ade231091243c7e702c08d82c3a58347880bd5cffa9f0238e'
+  'd2513a4952c619135e8be2b1cd1411843445456ad2400c1dce0cd3844d08dc2387edd1fe58874de5660fce716e1561695fb724e059e70f2e2ab123a7a040c7a8'
+  '4e73ba898247e83dad045e89ddce8f4cd2a73ad4b2bf05be1c9b4e8adc81f236847a93fce539cc1116809970b8a37f9bd9e7a94ef73b8cea3aa206e8deec27a9'
+  '6771ab741a3f647660b934b6887aa06e4603ac0b173704ab2d0e868fa82a41ed0f1a2386f4fa32541270e52b83d60e48644e9e9b580ea071dda7d7d0b6e43d1b'
+  '5fc24a8b972b71af0b653d051ae4d165368e283f95b1b571e2cc06d93753c5137e5685f830a053c924d1334f322560b934efcccc76f8acde9b956d7c45e661c5'
+)
+
+_pick() {
+  local p="$1" f d; shift
+  for f; do
+    d="$srcdir/$p/${f#$pkgdir/}"
+    mkdir -p "$(dirname "$d")"
+    mv "$f" "$d"
+    rmdir -p --ignore-fail-on-non-empty "$(dirname "$f")"
+  done
+}
+
+prepare() {
+  local patch_name
+  cd "$pkgbase"
+  patch --no-backup-if-mismatch -Np1 < "../$pkgbase-fix-python3.14-macro-redefinition.patch" || return
+  for patch_name in "${_xperia_patches[@]}"; do
+    patch --fuzz=0 -Np1 < "../$patch_name" || return
+  done
+
+  # add version, so that utils/gen-version.sh may rely on it
+  printf "%s\n" "$pkgver" > .tarball-version
+}
+
+build() {
+  local meson_options=(
+    -D v4l2=enabled
+    -D tracing=disabled
+    -D test=true
+    -D rpi-awb-nn=disabled
+  )
+
+  # GCC 16 on aarch64 misdiagnoses inlined shared_ptr construction (libcamera #332).
+  if [[ $(c++ -dumpfullversion) == 16.* ]]; then
+    export CXXFLAGS="$CXXFLAGS -Wno-error=array-bounds"
+  fi
+
+  arch-meson $pkgbase build "${meson_options[@]}"
+  meson compile -C build -j 14
+}
+
+check() {
+  # Skip tests failing due to requiring CLONE_NEWUSER/CLONE_NEWNET
+  local tests=$(
+    meson test -C build --list | awk '{print $3}' \
+      | grep -v single_stream_test \
+      | grep -v multi_stream_test \
+      | grep -v memory_lifetime_test \
+  )
+  # shellcheck disable=SC2068
+  meson test -C build ${tests[@]}
+}
+
+package_libcamera() {
+  license=(
+    Apache-2.0
+    CC0-1.0
+    'GPL-2.0-only WITH Linux-syscall-note'
+    GPL-2.0-or-later
+    LGPL-2.1-or-later
+    'GPL-2.0-or-later WITH Linux-syscall-note OR BSD-3-Clause'
+    'GPL-2.0-or-later WITH Linux-syscall-note OR MIT'
+  )
+  depends=(
+    glibc
+    gnutls
+    libcamera-ipa
+    libelf
+    libgcc
+    libglvnd
+    libpisp
+    libstdc++
+    libunwind
+    libyaml
+    libyuv
+    sh
+    systemd-libs libudev.so
+  )
+  optdepends=(
+    'gst-plugin-libcamera: GStreamer plugin'
+    'libcamera-docs: for documentation'
+    'libcamera-tools: for applications'
+  )
+  provides=(libcamera.so libcamera-base.so)
+
+  meson install -C build --destdir "$pkgdir"
+  install -vDm 644 $pkgbase/LICENSES/{BSD-3-Clause,Linux-syscall-note,MIT}.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+
+  (
+    cd "$pkgdir"
+    _pick $pkgbase-docs usr/share/doc
+    _pick $pkgbase-ipa usr/lib/libcamera/
+    _pick $pkgbase-tools usr/bin/{cam,libcamera-bug-report,lc-compliance,qcam}
+    _pick gst-plugin-$pkgbase usr/lib/gstreamer-*
+    _pick python-$pkgbase usr/lib/python*
+  )
+}
+
+package_libcamera-docs() {
+  pkgdesc+=" - documentation"
+  options=(!strip)
+  license=(
+    CC-BY-4.0
+    CC-BY-SA-4.0
+    CC0-1.0
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+  mv -v "$pkgdir/usr/share/doc/$pkgbase-$pkgver/" "$pkgdir/usr/share/doc/$pkgbase/"
+  rm -vr "$pkgdir/usr/share/doc/$pkgbase/html/.buildinfo"
+  rm -vr "$pkgdir/usr/share/doc/$pkgbase/html/.doctrees"
+}
+
+package_libcamera-ipa() {
+  pkgdesc+=" - signed IPA"
+  license=(
+    BSD-2-Clause
+    CC-BY-SA-4.0
+    CC0-1.0
+    GPL-2.0-or-later
+    LGPL-2.1-or-later
+  )
+  depends=(
+    glibc
+    libcamera libcamera.so libcamera-base.so
+    libgcc
+    libstdc++
+  )
+  # stripping requires re-signing of IPA libs, so we do it manually
+  options=(!strip)
+
+  strip $pkgname/usr/lib/libcamera/*{.so,proxy}
+  for _lib in $pkgname/usr/lib/libcamera/*.so; do
+    $pkgbase/src/ipa/ipa-sign.sh "$(find build -type f -iname "*ipa-priv-key.pem")" "$_lib" "$_lib.sign"
+  done
+  mv -v $pkgname/* "$pkgdir"
+  install -vDm 644 $pkgbase/LICENSES/BSD-2-Clause.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+}
+
+package_libcamera-tools() {
+  pkgdesc+=" - tools"
+  license=(
+    BSD-2-Clause
+    CC0-1.0
+    GPL-2.0-or-later
+    LGPL-2.1-or-later
+  )
+  depends=(
+    glibc
+    gtest
+    libcamera libcamera.so libcamera-base.so
+    libdrm
+    libevent libevent-2.1.so libevent_pthreads-2.1.so
+    libgcc
+    libjpeg-turbo libjpeg.so
+    libstdc++
+    libtiff libtiff.so
+    libyaml
+    qt6-base
+    sdl2
+  )
+  conflicts=("$pkgbase-tests<0.0.1-2")
+  replaces=("$pkgbase-tests<0.0.1-2")
+
+  mv -v $pkgname/* "$pkgdir"
+  install -vDm 644 $pkgbase/LICENSES/BSD-2-Clause.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+}
+
+package_gst-plugin-libcamera() {
+  pkgdesc="Multimedia graph framework - libcamera plugin"
+  license=(
+    CC0-1.0
+    LGPL-2.1-or-later
+  )
+  depends=(
+    glib2 libg{lib,object}-2.0.so
+    glibc
+    gst-plugins-base-libs
+    gstreamer
+    libcamera libcamera.so libcamera-base.so
+    libgcc
+    libstdc++
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+}
+
+package_python-libcamera() {
+  pkgdesc+=" - Python integration"
+  license=(
+    CC0-1.0
+    LGPL-2.1-or-later
+  )
+  depends=(
+    glibc
+    libcamera
+    libgcc
+    libstdc++
+    python
+  )
+
+  mv -v $pkgname/* "$pkgdir"
+}

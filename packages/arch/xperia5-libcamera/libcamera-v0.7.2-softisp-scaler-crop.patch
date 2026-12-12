@@ -1,0 +1,409 @@
+--- a/src/libcamera/software_isp/debayer.h
++++ b/src/libcamera/software_isp/debayer.h
+@@ -48,7 +48,10 @@
+ 	strideAndFrameSize(const PixelFormat &outputFormat, const Size &size) = 0;
+ 	virtual uint32_t preferredInputStride([[maybe_unused]] const PixelFormat &inputFormat, [[maybe_unused]] const Size &size) { return 0; }
+ 
+-	virtual void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) = 0;
++	virtual void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params,
++			    const Rectangle &crop) = 0;
++	virtual bool supportsScalerCrop() const { return false; }
++	virtual Size scalerCropSize() const { return {}; }
+ 	virtual int start() { return 0; }
+ 	virtual void stop() {}
+ 
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -9,6 +9,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <deque>
+ #include <memory>
+ #include <stdint.h>
+@@ -53,7 +54,8 @@
+ 	std::tuple<unsigned int, unsigned int> strideAndFrameSize(const PixelFormat &outputFormat, const Size &size) override;
+ 	uint32_t preferredInputStride(const PixelFormat &inputFormat, const Size &size) override;
+ 
+-	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) override;
++	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params,
++		     const Rectangle &crop) override;
+ 	int start() override;
+ 	void stop() override;
+ 
+@@ -67,8 +69,13 @@
+ 	int initBayerShaders(PixelFormat inputFormat, PixelFormat outputFormat);
+ 	int getShaderVariableLocations();
+ 	float outputScale() const;
+-	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
+-	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
++	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params,
++				     const Rectangle &crop);
++	bool supportsScalerCrop() const override { return true; }
++	Size scalerCropSize() const override;
++	std::array<GLfloat, 8> textureCoordinates_;
++	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params,
++		       const Rectangle &crop, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
+ 
+ 	eGLImage *getCachedInputFrameBuffer(FrameBuffer *input, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer);
+ 	eGLImage *getCachedOutputFrameBuffer(FrameBuffer *output);
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -42,7 +42,8 @@
+ 	std::vector<PixelFormat> formats(PixelFormat input) override;
+ 	std::tuple<unsigned int, unsigned int>
+ 	strideAndFrameSize(const PixelFormat &outputFormat, const Size &size) override;
+-	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params) override;
++	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params,
++		     const Rectangle &crop) override;
+ 	int start() override;
+ 	void stop() override;
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) override;
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -1065,7 +1065,8 @@
+ 	params_ = params;
+ }
+ 
+-void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params)
++void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params,
++			 [[maybe_unused]] const Rectangle &crop)
+ {
+ 	bench_.startFrame();
+ 
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -337,7 +337,7 @@
+ 	 * dimensions alone describe the same view at several scales and
+ 	 * would move exposure metering from the center to the full frame.
+ 	 */
+-	const Size visible = (outputSize_ / outputScale()).boundedTo(inputCfg.size);
++	const Size visible = scalerCropSize();
+ 	const Point center(visible.width / 2, visible.height / 2);
+ 	const Size meterSize = (visible / 6.0f).expandedTo(inputConfig_.patternSize);
+ 	const Size awbSize = (visible / 10.0f).expandedTo(inputConfig_.patternSize);
+@@ -396,7 +396,13 @@
+ 			static_cast<float>(outputSize_.height) / nativeOutputSize_.height);
+ }
+ 
+-void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerParams &params)
++Size DebayerEGL::scalerCropSize() const
++{
++	return (outputSize_ / outputScale()).boundedTo({ width_, height_ });
++}
++
++void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerParams &params,
++					const Rectangle &crop)
+ {
+ 	/*
+ 	 * Raw Bayer 8-bit, and packed raw Bayer 10-bit/12-bit formats
+@@ -429,12 +435,19 @@
+ 		{ +1.0f, +1.0f },
+ 		{ +1.0f, -1.0f },
+ 	};
+-	static const GLfloat tcoordinates[4][2] = {
+-		{ 0.0f, 0.0f },
+-		{ 0.0f, 1.0f },
+-		{ 1.0f, 1.0f },
+-		{ 1.0f, 0.0f },
+-	};
++	GLfloat left = 0.0f, top = 0.0f, right = 1.0f, bottom = 1.0f;
++	if (!crop.isNull()) {
++		left = static_cast<GLfloat>(crop.x) / width_;
++		top = static_cast<GLfloat>(crop.y) / height_;
++		/*
++		 * The viewport is in input pixels, while the output framebuffer
++		 * clips it to outputSize_. Map that visible area to the requested
++		 * source rectangle and keep the Bayer sampling phase unchanged.
++		 */
++		right = left + static_cast<GLfloat>(crop.width) * scale / outputSize_.width;
++		bottom = top + static_cast<GLfloat>(crop.height) * scale / outputSize_.height;
++	}
++	textureCoordinates_ = { left, top, left, bottom, right, bottom, right, top };
+ 
+ 	/* vertexIn - bayer_8.vert */
+ 	glEnableVertexAttribArray(attributeVertex_);
+@@ -444,7 +457,7 @@
+ 	/* textureIn - bayer_8.vert */
+ 	glEnableVertexAttribArray(attributeTexture_);
+ 	glVertexAttribPointer(attributeTexture_, 2, GL_FLOAT, GL_TRUE,
+-			      2 * sizeof(GLfloat), tcoordinates);
++			      2 * sizeof(GLfloat), textureCoordinates_.data());
+ 
+ 	/*
+ 	 * Set the sampler2D to the respective texture unit for each texutre
+@@ -593,7 +606,8 @@
+ 	return eglImageOut;
+ }
+ 
+-int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer)
++int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params,
++			   const Rectangle &crop, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer)
+ {
+ 	eGLImage *eglImageIn;
+ 	eGLImage *eglImageOut;
+@@ -609,7 +623,7 @@
+ 		return -ENOMEM;
+ 
+ 	egl_.attachTextureToFBO(*eglImageOut);
+-	setShaderVariableValues(*eglImageIn, params);
++	setShaderVariableValues(*eglImageIn, params, crop);
+ 
+ 	glViewport(0, 0, width_, height_);
+ 	glClear(GL_COLOR_BUFFER_BIT);
+@@ -626,7 +640,8 @@
+ 	return 0;
+ }
+ 
+-void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params)
++void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params,
++			const Rectangle &crop)
+ {
+ 	bench_.startFrame();
+ 
+@@ -639,7 +654,7 @@
+ 	std::optional<MappedFrameBuffer> inMapped;
+ 	std::optional<DmaSyncer> inDmaSyncer;
+ 
+-	if (debayerGPU(input, output, params, &inMapped, &inDmaSyncer)) {
++	if (debayerGPU(input, output, params, crop, &inMapped, &inDmaSyncer)) {
+ 		LOG(Debayer, Error) << "debayerGPU failed";
+ 		goto error;
+ 	}
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -78,9 +78,11 @@
+ 
+ 	void queueRequest(const uint32_t frame, const ControlList &controls);
+ 	int queueBuffers(uint32_t frame, FrameBuffer *input,
+-			 const std::map<const Stream *, FrameBuffer *> &outputs);
++			 const std::map<const Stream *, FrameBuffer *> &outputs,
++			 const Rectangle &crop);
+ 
+-	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output);
++	bool supportsScalerCrop() const;
++	Size scalerCropSize() const;
+ 
+ 	Signal<FrameBuffer *> inputBufferReady;
+ 	Signal<FrameBuffer *> outputBufferReady;
+@@ -89,6 +91,7 @@
+ 	Signal<const ControlList &> setSensorControls;
+ 
+ private:
++	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const Rectangle &crop);
+ 	void saveIspParams();
+ 	void setSensorCtrls(const ControlList &sensorControls);
+ 	void statsReady(uint32_t frame, uint32_t bufferId);
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -340,10 +340,12 @@
+  * \param[in] input The input framebuffer
+  * \param[in] outputs The container holding the output stream pointers and
+  * their respective frame buffer outputs
++ * \param[in] crop Input pixel rectangle, or empty for the normal field of view
+  * \return 0 on success, a negative errno on failure
+  */
+ int SoftwareIsp::queueBuffers(uint32_t frame, FrameBuffer *input,
+-			      const std::map<const Stream *, FrameBuffer *> &outputs)
++			      const std::map<const Stream *, FrameBuffer *> &outputs,
++			      const Rectangle &crop)
+ {
+ 	/*
+ 	 * Validate the outputs as a sanity check: at least one output is
+@@ -365,7 +367,7 @@
+ 
+ 	for (const auto &[stream, buffer] : outputs) {
+ 		queuedOutputBuffers_.push_back(buffer);
+-		process(frame, input, buffer);
++		process(frame, input, buffer, crop);
+ 	}
+ 
+ 	return 0;
+@@ -423,12 +425,23 @@
+  * \param[in] frame The frame number
+  * \param[in] input The input framebuffer
+  * \param[out] output The framebuffer to write the processed frame to
+- */
+-void SoftwareIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output)
++ * \param[in] crop Input pixel rectangle, or empty for the normal field of view
++ */
++void SoftwareIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const Rectangle &crop)
+ {
+ 	ipa_->computeParams(frame);
+ 	debayer_->invokeMethod(&Debayer::process,
+-			       ConnectionTypeQueued, frame, input, output, debayerParams_);
++			       ConnectionTypeQueued, frame, input, output, debayerParams_, crop);
++}
++
++bool SoftwareIsp::supportsScalerCrop() const
++{
++	return debayer_->supportsScalerCrop();
++}
++
++Size SoftwareIsp::scalerCropSize() const
++{
++	return debayer_->scalerCropSize();
+ }
+ 
+ void SoftwareIsp::saveIspParams()
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -309,6 +309,8 @@
+ 	void clearIncompleteRequests();
+ 	int preparePhaseCapture();
+ 	void resetFocusControls(const ControlList *controls);
++	void configureScalerCrop(const Size &inputSize = {});
++	void resetScalerCrop(const ControlList *controls);
+ 	void stopPhaseCapture();
+ 	void releasePhaseCapture();
+ 	void configurePhaseInput(const V4L2DeviceFormat &format);
+@@ -399,6 +401,13 @@
+ 	struct PhaseFrame;
+ 	MediaLink *phaseMetadataLink() const;
+ 	void processFocusControls(Request *request, uint64_t timestamp);
++	Rectangle scalerCropForFrame(Request *request);
++	void updateScalerCrop(const ControlList &controls);
++	Rectangle analogueCrop_;
++	Rectangle defaultScalerCrop_;
++	Rectangle scalerCrop_;
++	Size scalerInputSize_;
++	Size minScalerCropSize_;
+ 	void beginFocusScan(uint64_t timestamp, unsigned int settlingFrames);
+ 	void monitorFocus(const ImageFrame &image, const PhaseFrame &phase);
+ 	bool monitoringFocus() const;
+@@ -832,6 +841,14 @@
+ 	}
+ 
+ 	properties_ = sensor_->properties();
++	if (swIsp_ && swIsp_->supportsScalerCrop()) {
++		/* The range is refined once a sensor mode and stream are configured. */
++		ControlInfoMap::Map controlsMap(controlInfo_.begin(), controlInfo_.end());
++		controlsMap.emplace(&controls::ScalerCrop,
++				    ControlInfo(Rectangle{}, Rectangle{}, Rectangle{}));
++		controlInfo_ = ControlInfoMap(std::move(controlsMap), controls::controls);
++		properties_.set(properties::ScalerCropMaximum, Rectangle{});
++	}
+ 
+ 	/* Find the first subdev that can generate a frame start signal, if any. */
+ 	frameStartEmitter_ = nullptr;
+@@ -1323,6 +1340,77 @@
+ 		phaseFrames_.pop_front();
+ }
+ 
++void SimpleCameraData::configureScalerCrop(const Size &inputSize)
++{
++	analogueCrop_ = {};
++	defaultScalerCrop_ = {};
++	scalerCrop_ = {};
++	scalerInputSize_ = inputSize;
++
++	ControlInfoMap::Map controlsMap(controlInfo_.begin(), controlInfo_.end());
++	controlsMap.erase(&controls::ScalerCrop);
++	if (!inputSize.isNull() && swIsp_) {
++		const Size visible = swIsp_->scalerCropSize();
++		IPACameraSensorInfo info;
++		if (!visible.isNull() && !sensor_->sensorInfo(&info) &&
++		    !info.analogCrop.isNull()) {
++			analogueCrop_ = info.analogCrop;
++			defaultScalerCrop_ = Rectangle(visible)
++				.scaledBy(analogueCrop_.size(), inputSize)
++				.translatedBy(analogueCrop_.topLeft());
++			minScalerCropSize_ = defaultScalerCrop_.size() / 4.0f;
++			controlsMap.emplace(&controls::ScalerCrop,
++					    ControlInfo(Rectangle(minScalerCropSize_),
++							analogueCrop_, defaultScalerCrop_));
++		}
++	}
++	if (!analogueCrop_.isNull() || properties_.contains(properties::ScalerCropMaximum.id()))
++		properties_.set(properties::ScalerCropMaximum, analogueCrop_);
++	controlInfo_ = ControlInfoMap(std::move(controlsMap), controls::controls);
++}
++
++void SimpleCameraData::resetScalerCrop(const ControlList *controls)
++{
++	scalerCrop_ = defaultScalerCrop_;
++	if (controls)
++		updateScalerCrop(*controls);
++}
++
++void SimpleCameraData::updateScalerCrop(const ControlList &controls)
++{
++	if (analogueCrop_.isNull())
++		return;
++
++	const auto requested = controls.get(controls::ScalerCrop);
++	if (!requested)
++		return;
++
++	/* A null rectangle restores the field of view of the configured stream. */
++	if (!requested->width || !requested->height || *requested == defaultScalerCrop_) {
++		scalerCrop_ = defaultScalerCrop_;
++		return;
++	}
++
++	const Rectangle bounded = requested->enclosedIn(analogueCrop_);
++	const Size size = bounded.size().boundedToAspectRatio(defaultScalerCrop_.size())
++				       .expandedTo(minScalerCropSize_);
++	scalerCrop_ = size.centeredTo(bounded.center()).enclosedIn(analogueCrop_);
++}
++
++Rectangle SimpleCameraData::scalerCropForFrame(Request *request)
++{
++	if (analogueCrop_.isNull())
++		return {};
++
++	updateScalerCrop(request->controls());
++	request->_d()->metadata().set(controls::ScalerCrop, scalerCrop_);
++	if (scalerCrop_ == defaultScalerCrop_)
++		return {};
++
++	return scalerCrop_.translatedBy(-analogueCrop_.topLeft())
++			  .scaledBy(scalerInputSize_, analogueCrop_.size());
++}
++
+ void SimpleCameraData::resetFocusControls(const ControlList *initial)
+ {
+ 	afMode_ = controls::AfModeContinuous;
+@@ -1974,7 +2062,8 @@
+ 			 * already here.
+ 			 */
+ 			swIsp_->queueBuffers(request->sequence(), buffer,
+-					     conversionQueue_.front().outputs);
++					     conversionQueue_.front().outputs,
++					     scalerCropForFrame(request));
+ 
+ 		conversionQueue_.pop();
+ 		return;
+@@ -2629,8 +2718,10 @@
+ 			data->rawStream_ = &data->streams_[i];
+ 	}
+ 
+-	if (outputCfgs.empty())
++	if (outputCfgs.empty()) {
++		data->configureScalerCrop();
+ 		return 0;
++	}
+ 
+ 	StreamConfiguration inputCfg;
+ 	inputCfg.pixelFormat = videoFormat.toPixelFormat();
+@@ -2643,7 +2734,10 @@
+ 	} else {
+ 		ipa::soft::IPAConfigInfo configInfo;
+ 		configInfo.sensorControls = data->sensor_->controls();
+-		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo);
++		ret = data->swIsp_->configure(inputCfg, outputCfgs, configInfo);
++		if (ret == 0)
++			data->configureScalerCrop(inputCfg.size);
++		return ret;
+ 	}
+ }
+ 
+@@ -2703,6 +2797,7 @@
+ 	video->bufferReady.connect(data, &SimpleCameraData::imageBufferReady);
+ 
+ 	data->resetFocusControls(controls);
++	data->resetScalerCrop(controls);
+ 	ret = data->preparePhaseCapture();
+ 	if (ret < 0) {
+ 		LOG(SimplePipeline, Warning) << "Cannot prepare CSI-2 phase capture: " << ret;

@@ -1,0 +1,59 @@
+libcamera: simple: recheck telephoto phase at the measured contrast peak
+
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -436,7 +436,7 @@
+ 	};
+ 
+ 	struct TeleFocusSearch {
+-		enum class Step { Inspect, Coarse, Fine, Reference, Phase };
++		enum class Step { Inspect, Coarse, Fine, Reference, Phase, VerifyReference };
+ 		Step step = Step::Inspect;
+ 		unsigned int index = 0;
+ 		int initial = 0;
+@@ -1672,6 +1672,7 @@
+ 		moveTeleFocus(search.initial);
+ 		return;
+ 	case Step::Phase:
++	case Step::VerifyReference:
+ 		break;
+ 	}
+ 
+@@ -1685,9 +1686,17 @@
+ 
+ 	const double error = (errors.front() + errors.back()) / 2;
+ 	++afObservations_;
+-	if (std::abs(error) <= 1.35) {
+-		afState_ = observation.detail >= 0.97 * search.bestDetail
+-				   ? controls::AfStateFocused : controls::AfStateFailed;
++	const bool detailConfirmed = observation.detail >= 0.97 * search.bestDetail;
++	if (search.step == Step::VerifyReference) {
++		if (std::abs(error) <= 1.35 && detailConfirmed) {
++			afState_ = controls::AfStateFocused;
++			LOG(SimplePipeline, Debug) << "Telephoto phase confirmed at " << *actual;
++		}
++		return;
++	}
++
++	if (std::abs(error) <= 1.35 && detailConfirmed) {
++		afState_ = controls::AfStateFocused;
+ 		LOG(SimplePipeline, Info)
+ 			<< "Telephoto phase result position " << *actual
+ 			<< ", residual " << error << ", detail " << observation.detail
+@@ -1705,8 +1714,14 @@
+ 	const int target = std::clamp(static_cast<int>(std::lround(
+ 					      *actual + std::clamp(correction, -500.0, 500.0))),
+ 				      0, 1023);
+-	if (search.measurements.size() >= 5 || std::abs(target - *actual) < 15) {
+-		afState_ = controls::AfStateFailed;
++	/*
++	 * Phase can be ambiguous away from the contrast peak. Revisit the
++	 * measured peak and require a new phase and detail observation.
++	 */
++	if (std::abs(error) <= 1.35 || search.measurements.size() >= 5 ||
++	    std::abs(target - *actual) < 15) {
++		search.step = Step::VerifyReference;
++		moveTeleFocus(search.best);
+ 		return;
+ 	}
+ 	search.measurements.emplace_back(*actual, error);

@@ -1,0 +1,23 @@
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 9457d62..efc25dd 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -642,6 +642,18 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx477", CameraSensorHelperImx477)
+ 
++class CameraSensorHelperImx563 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperImx563()
++	{
++		/* The 10-bit optical black level is 64. */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("imx563", CameraSensorHelperImx563)
++
+ class CameraSensorHelperImx678 : public CameraSensorHelper
+ {
+ public:

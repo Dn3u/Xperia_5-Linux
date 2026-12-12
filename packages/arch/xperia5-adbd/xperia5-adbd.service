@@ -1,0 +1,20 @@
+[Unit]
+Description=Xperia 5 authenticated USB Android Debug Bridge daemon
+After=systemd-modules-load.service xperia5-usb-startup-recover.service
+ConditionPathExists=/sys/kernel/config/usb_gadget/x5/UDC
+ConditionFileNotEmpty=/etc/xperia5/adbd/adb_keys
+
+[Service]
+Type=simple
+User=xperia
+WorkingDirectory=/home/xperia
+ExecStartPre=+/usr/libexec/xperia5-adbd-gadget prepare
+ExecStart=/usr/bin/adbd
+ExecStartPost=+/usr/libexec/xperia5-adbd-gadget attach
+ExecStopPost=+/usr/libexec/xperia5-adbd-gadget detach
+Restart=always
+RestartSec=1s
+TimeoutStartSec=12s
+
+[Install]
+WantedBy=multi-user.target

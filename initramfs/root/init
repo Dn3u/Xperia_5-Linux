@@ -1,0 +1,261 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Boot a local Linux root from microSD or USB mass storage.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+/bin/busybox --install -s /bin
+
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev
+mkdir -p /sys/kernel/config /newroot /root-volume /run
+mount -t configfs none /sys/kernel/config
+
+say() { printf '<5>[x5] %s\n' "$*" > /dev/kmsg; }
+
+root_selector=${X5_ROOT_SELECTOR:-}
+btrfs_subvol=
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+		root=UUID=*|root=PARTUUID=*|root=PARTLABEL=*)
+			root_selector=${arg#root=} ;;
+		x5.sd_uuid=*)
+			root_selector=UUID=${arg#x5.sd_uuid=} ;;
+		rootflags=subvol=*,*|rootflags=subvolid=*,*)
+			flags=${arg#rootflags=}
+			btrfs_subvol=${flags%%,*} ;;
+		rootflags=subvol=*|rootflags=subvolid=*)
+			btrfs_subvol=${arg#rootflags=} ;;
+	esac
+done
+
+start_gadget() {
+	mode=${1:-normal}
+	# The port cannot export ACM while it is a USB host.
+	[ -e /sys/class/udc/a600000.usb ] || return 1
+	G=/sys/kernel/config/usb_gadget/x5
+	mkdir -p "$G"
+	(
+		cd "$G" || exit 1
+		echo 0x18d1 > idVendor
+		echo 0xd001 > idProduct
+		mkdir -p strings/0x409 configs/c.1/strings/0x409 functions/acm.usb0
+		echo QV7111U727       > strings/0x409/serialnumber
+		echo Sony             > strings/0x409/manufacturer
+		if [ "$mode" = rescue ]; then
+			echo "Xperia 5 Rescue" > strings/0x409/product
+			echo "ACM" > configs/c.1/strings/0x409/configuration
+		else
+			echo "Xperia 5 Linux" > strings/0x409/product
+			echo "acm+ecm" > configs/c.1/strings/0x409/configuration
+			mkdir -p functions/ecm.usb0
+			echo 02:9c:cd:fe:bc:01 > functions/ecm.usb0/dev_addr || exit 1
+			echo 02:9c:cd:fe:bc:02 > functions/ecm.usb0/host_addr || exit 1
+			ln -sf functions/ecm.usb0 configs/c.1/
+		fi
+		echo 896 > configs/c.1/MaxPower || exit 1
+		echo 0 > functions/acm.usb0/protocol ||
+			say "Could not set ACM console protocol"
+		ln -sf functions/acm.usb0 configs/c.1/
+		if ! echo a600000.usb > UDC; then
+			[ "$mode" = normal ] || exit 1
+			say "Could not bind ACM and ECM, retrying with ACM"
+			rm configs/c.1/ecm.usb0 || exit 1
+			echo "ACM" > configs/c.1/strings/0x409/configuration
+			echo a600000.usb > UDC || exit 1
+		fi
+	) || return 1
+}
+
+is_transport() {
+	parent=$(dirname "$(readlink -f "$1")")
+	device=$(readlink -f "$parent/device")
+	case "$2:$device" in
+		ufs:*/1d84000.ufshc/*) return 0 ;;
+		usb:*/usb[0-9]*/*)
+			# A USB mass storage partition uses SCSI disk naming.
+			case "${1##*/}" in sd*) return 0 ;; *) return 1 ;; esac ;;
+		*) return 1 ;;
+	esac
+}
+
+# Resolve init inside the mounted root, including absolute and relative symlinks.
+has_root_init() (
+    root=$1
+    remaining=sbin/init
+    resolved=
+    links=0
+
+    while [ -n "$remaining" ]; do
+        component=${remaining%%/*}
+        case "$remaining" in
+            */*)
+                remaining=${remaining#*/}
+                remaining=${remaining:-.}
+                ;;
+            *) remaining= ;;
+        esac
+        case "$component" in
+            ""|.) continue ;;
+            ..) resolved=${resolved%/*}; continue ;;
+        esac
+
+        path=$root$resolved/$component
+        if [ -L "$path" ]; then
+            links=$((links + 1))
+            [ "$links" -le 40 ] || exit 1
+            target=$(readlink "$path") || exit 1
+            case "$target" in /*) resolved= ;; esac
+            remaining=$target${remaining:+/$remaining}
+            continue
+        fi
+        resolved=$resolved/$component
+        [ -z "$remaining" ] || [ -d "$path" ] || exit 1
+    done
+
+    [ -f "$root$resolved" ] && [ -x "$root$resolved" ]
+)
+
+check_root_volume() {
+    case "$fs" in
+        ext4) options=ro,noload ;;
+        btrfs) options=ro,rescue=nologreplay${btrfs_subvol:+,$btrfs_subvol} ;;
+        *) return 1 ;;
+    esac
+    mount -t "$fs" -o "$options" "$node" /root-volume || return 1
+    if ! has_root_init /root-volume; then
+        umount /root-volume
+        return 1
+    fi
+    umount /root-volume
+}
+
+mount_root_volume() {
+    case "$fs" in
+        ext4) options=rw,noatime ;;
+        btrfs) options=rw,noatime${btrfs_subvol:+,$btrfs_subvol} ;;
+    esac
+    mount -t "$fs" -o "$options" "$node" /newroot
+}
+
+find_local_root() {
+	selector=$1
+	key=${selector%%=*}
+	value=${selector#*=}
+	[ -n "$key" ] && [ -n "$value" ] || return 1
+	for transport in "$2"; do
+		case "$transport" in
+			sd) set -- /dev/mmcblk[0-9]*p[0-9]* ;;
+			usb|ufs) set -- /dev/sd* ;;
+			*) return 1 ;;
+		esac
+		for node do
+			[ -b "$node" ] || continue
+			entry=/sys/class/block/${node##*/}
+			[ -r "$entry/partition" ] || continue
+			[ "$transport" = sd ] || is_transport "$entry" "$transport" || continue
+			case "$key" in
+				DEVICE) [ "$transport" = sd ] || continue ;;
+				PARTLABEL)
+					grep -Fxq "PARTNAME=$value" "$entry/uevent" || continue ;;
+				PARTUUID)
+					grep -Fxqi "PARTUUID=$value" "$entry/uevent" || continue ;;
+				UUID)
+					metadata=$(blkid "$node")
+					case "$metadata" in
+						*" UUID=\"$value\""*) ;;
+						*) continue ;;
+					esac ;;
+				*) return 1 ;;
+			esac
+			[ "$key" = UUID ] || metadata=$(blkid "$node")
+			case "$metadata" in
+				*' TYPE="ext4"'*) fs=ext4 ;;
+				*' TYPE="btrfs"'*) fs=btrfs ;;
+				*) continue ;;
+			esac
+			if check_root_volume && mount_root_volume; then
+				printf '%s %s %s\n' "$transport" "$node" "$fs" > /run/x5-root.pending
+				mv /run/x5-root.pending /run/x5-root
+				return 0
+			fi
+		done
+	done
+	return 1
+}
+
+uptime_seconds() {
+    read -r uptime rest < /proc/uptime
+    printf '%s\n' "${uptime%%.*}"
+}
+
+search_for_root() {
+    while :; do
+        now=$(uptime_seconds)
+        if [ -n "$root_selector" ]; then
+            for scan_transport in sd usb ufs; do
+                [ "$scan_transport" != ufs ] || [ "$now" -ge "$ufs_after" ] || break
+                find_local_root "$root_selector" "$scan_transport" && return
+            done
+        fi
+        if [ "$now" -ge "$fallback_after" ]; then
+            find_local_root DEVICE=mmc sd && return
+            find_local_root PARTLABEL=userdata usb && return
+            if [ "$now" -ge "$ufs_after" ]; then
+                find_local_root PARTLABEL=userdata ufs && return
+            fi
+        fi
+        sleep 1
+    done
+}
+
+rescue() {
+    say "$1"
+    mkdir -p /etc
+    printf '\nXperia 5 rescue: %s\nConnect the phone to a computer for USB serial.\n' "$1" >/etc/issue
+    rescue_power_key &
+    rescue_serial &
+    wait_for_rescue_usb
+    cat /etc/issue >/dev/console
+    while :; do
+        if [ -c /dev/tty1 ]; then
+            getty -L -n -l /bin/sh 115200 tty1 vt100
+        fi
+        sleep 1
+    done
+}
+
+. /bin/offline-charge
+. /bin/rescue-usb
+early_power_policy
+
+search_start=$(uptime_seconds)
+deadline=$((search_start + 30))
+fallback_after=$search_start
+ufs_after=$((search_start + 5))
+if [ -n "$root_selector" ]; then
+    fallback_after=$((search_start + 8))
+    ufs_after=$fallback_after
+fi
+search_for_root &
+search_pid=$!
+while [ ! -f /run/x5-root ]; do
+    if [ "$(uptime_seconds)" -ge "$deadline" ]; then
+        kill "$search_pid" 2>/dev/null || true
+        rescue "No usable Linux root found within 30 seconds"
+    fi
+    sleep 1
+done
+wait "$search_pid"
+read -r transport node fs < /run/x5-root
+say "local root $transport $node ($fs)"
+# The Type-C port is occupied when USB storage is the root device.
+if [ "$transport" != usb ]; then
+    start_gadget || say "USB gadget unavailable"
+fi
+
+for d in tmp run dev/shm; do
+    mkdir -p "/newroot/$d"
+    mount -t tmpfs -o size=400M none "/newroot/$d" 2>/dev/null || true
+done
+/bin/xperia5-stock-firmware /newroot/run || say "UFS firmware unavailable during early boot"
+exec switch_root /newroot /sbin/init

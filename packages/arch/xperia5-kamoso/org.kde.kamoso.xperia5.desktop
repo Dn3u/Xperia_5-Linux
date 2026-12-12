@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kamoso (MP4)
+Name[zh_CN]=Kamoso（MP4 录像）
+Comment=Take photos and record MP4 video
+Comment[zh_CN]=拍照和录制 MP4 视频
+Icon=kamoso
+Exec=/usr/libexec/xperia5-kamoso/kamoso
+Terminal=false
+Categories=Qt;KDE;AudioVideo;Video;Recorder;

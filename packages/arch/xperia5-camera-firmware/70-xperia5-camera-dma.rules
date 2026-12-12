@@ -1,0 +1,2 @@
+# Give the active local seat access to the system heap used by libcamera's software ISP.
+SUBSYSTEM=="dma_heap", KERNEL=="system", TAG+="uaccess"

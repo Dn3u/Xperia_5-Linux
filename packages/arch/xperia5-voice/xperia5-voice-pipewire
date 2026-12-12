@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Connect an active Q6 call's host PCM to existing PipeWire audio nodes."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+
+VOICE_PCM = "hw:X5,17"
+VOICE_STATUS = Path("/proc/asound/X5")
+AUDIO_ARGS = ("--rate", "48000", "--channels", "1")
+PCM_ARGS = ("-q", "-D", VOICE_PCM, "-t", "raw", "-f", "S16_LE",
+            "-r", "48000", "-c", "1", "--period-size=960", "--buffer-size=3840")
+
+
+def graph():
+    return json.loads(subprocess.check_output(["pw-dump"], text=True, timeout=3))
+
+
+def usb_targets(objects):
+    """Use the selected USB output, preferring that card's microphone."""
+    defaults = {}
+    for obj in objects:
+        if obj.get("props", {}).get("metadata.name") == "default":
+            defaults.update({
+                entry["key"]: entry["value"].get("name")
+                for entry in obj.get("metadata", [])
+                if entry["subject"] == 0 and isinstance(entry["value"], dict)
+            })
+    usb_devices = {
+        str(obj["id"]) for obj in objects
+        if obj["type"] == "PipeWire:Interface:Device"
+        and obj.get("info", {}).get("props", {}).get("device.bus") == "usb"
+    }
+    nodes = [
+        obj.get("info", {}).get("props", {}) for obj in objects
+        if obj["type"] == "PipeWire:Interface:Node"
+    ]
+    sink = next((node for node in nodes
+                 if node.get("media.class") == "Audio/Sink"
+                 and node.get("node.name") == defaults.get("default.audio.sink")
+                 and str(node.get("device.id")) in usb_devices), None)
+    if sink is None:
+        return None
+    sources = [node for node in nodes
+               if node.get("media.class") == "Audio/Source"
+               and str(node.get("device.id")) == str(sink["device.id"])]
+    mic = next((node for node in sources
+                if node.get("node.name") == defaults.get("default.audio.source")),
+               sources[0] if len(sources) == 1 else None)
+    if not sources:
+        mic = next((node for node in nodes if node.get("media.class") == "Audio/Source"
+                    and node.get("node.name") in (
+                        "alsa_input.platform-sound.HiFi__Mic__source",
+                        "alsa_input.platform-sound.pro-input-1",
+                    )), None)
+    if mic is None:
+        return None
+    return sink["node.name"], mic["node.name"]
+
+
+def target(objects, name, media_class):
+    matches = []
+    for obj in objects:
+        if obj["type"] != "PipeWire:Interface:Node":
+            continue
+        props = obj.get("info", {}).get("props", {})
+        if props.get("node.name") == name and props.get("media.class") == media_class:
+            matches.append((obj["id"], props["object.serial"]))
+    if len(matches) != 1:
+        raise ValueError(f"expected one {media_class} with name {name!r}")
+    return matches[0]
+
+
+def pw_stream(record, serial, name):
+    props = json.dumps({
+        "node.name": name,
+        "node.dont-fallback": True,
+        "node.dont-reconnect": True,
+        "node.dont-move": True,
+    })
+    return ("pw-cat", "--record" if record else "--playback", "--raw", *AUDIO_ARGS,
+            "--format", "s16", "--latency", "40ms", "--media-role", "Communication",
+            "--target", str(serial), "--properties", props, "-")
+
+
+def linked(objects, sink_id, source_id, downlink, uplink):
+    nodes = {
+        obj.get("info", {}).get("props", {}).get("node.name"): obj["id"]
+        for obj in objects if obj["type"] == "PipeWire:Interface:Node"
+    }
+    links = {
+        (info["output-node-id"], info["input-node-id"])
+        for obj in objects if obj["type"] == "PipeWire:Interface:Link"
+        if (info := obj.get("info", {})).get("state") == "active"
+    }
+    return ((nodes.get(downlink), sink_id) in links
+            and (source_id, nodes.get(uplink)) in links)
+
+
+def pcm_running():
+    for direction in ("c", "p"):
+        status = VOICE_STATUS / f"pcm17{direction}/sub0/status"
+        if "state: RUNNING" not in status.read_text():
+            return False
+    return True
+
+
+def call_route_available():
+    output = subprocess.check_output(
+        ["amixer", "-c", "X5", "cget", "name=Voice Call Output"], text=True, timeout=2,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    if "  : values=0" not in output.splitlines():
+        return False
+    return any("state: RUNNING" in
+               (VOICE_STATUS / f"pcm{device}p/sub0/status").read_text()
+               for device in (15, 18))
+
+
+def watch_usb():
+    parent = os.getppid()
+    stopping = False
+    child = None
+    previous = None
+
+    def stop(_signal, _frame):
+        nonlocal stopping
+        stopping = True
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, stop)
+
+    def close_bridge():
+        if child is not None:
+            if child.poll() is None:
+                child.terminate()
+            child.wait()
+
+    try:
+        while not stopping and os.getppid() == parent:
+            selected = usb_targets(graph()) if call_route_available() else None
+            if selected != previous:
+                close_bridge()
+                child = None
+                previous = selected
+                if selected is not None:
+                    sink, source = selected
+                    child = subprocess.Popen([sys.executable, __file__, "--sink", sink,
+                                              "--source", source])
+            time.sleep(0.5)
+    finally:
+        close_bridge()
+
+
+def relay(playback, capture):
+    objects = graph()
+    sink_id, sink_serial = target(objects, playback, "Audio/Sink")
+    source_id, source_serial = target(objects, capture, "Audio/Source")
+    downlink = f"xperia5.voice.downlink.{os.getpid()}"
+    uplink = f"xperia5.voice.uplink.{os.getpid()}"
+    children = []
+    stopping = False
+
+    def stop(_signal, _frame):
+        nonlocal stopping
+        stopping = True
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, stop)
+
+    # Each producer's pipe is owned by the consuming process after it starts.
+    def pipe(producer, consumer):
+        source = subprocess.Popen(producer, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE)
+        children.append(source)
+        with source.stdout as stream:
+            children.append(subprocess.Popen(consumer, stdin=stream,
+                                             stdout=subprocess.DEVNULL))
+
+    try:
+        pipe(("arecord", *PCM_ARGS), pw_stream(False, sink_serial, downlink))
+        pipe(pw_stream(True, source_serial, uplink), ("aplay", *PCM_ARGS))
+
+        ready = False
+        deadline = time.monotonic() + 5
+        while not stopping:
+            for process in children:
+                status = process.poll()
+                if status is not None:
+                    raise RuntimeError(f"{process.args[0]} exited with status {status}")
+
+            if not ready:
+                ready = pcm_running() and linked(graph(), sink_id, source_id, downlink, uplink)
+                if ready:
+                    print("ready", flush=True)
+                elif time.monotonic() >= deadline:
+                    raise RuntimeError("the call PCM or requested PipeWire links did not start")
+
+            time.sleep(0.1)
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+        for child in children:
+            try:
+                child.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sink", help="PipeWire playback node.name")
+    parser.add_argument("--source", help="PipeWire microphone node.name")
+    parser.add_argument("--watch-usb", action="store_true",
+                        help="follow the selected USB playback device during a call")
+    args = parser.parse_args()
+    if (args.watch_usb and (args.sink or args.source)
+            or not args.watch_usb and not (args.sink and args.source)):
+        parser.error("use --watch-usb or specify both --sink and --source")
+    try:
+        if args.watch_usb:
+            watch_usb()
+        else:
+            relay(args.sink, args.source)
+    except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"voice bridge: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

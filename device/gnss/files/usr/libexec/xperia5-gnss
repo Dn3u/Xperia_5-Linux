@@ -1,0 +1,208 @@
+#!/usr/bin/python3
+"""Relay native Qualcomm LOC NMEA to GeoClue on demand."""
+
+import os
+import re
+import select
+import signal
+import socket
+import struct
+import time
+from contextlib import ExitStack
+
+HEADER = struct.Struct("<BHHH")
+TLV = struct.Struct("<BH")
+REGISTER, START, STOP, NMEA = 0x21, 0x22, 0x23, 0x26
+SET_LOCK, GET_LOCK, SET_NMEA, GET_NMEA, GET_MODE = 0x3A, 0x3B, 0x3E, 0x3F, 0x4B
+STANDARD_SENTENCE = re.compile(rb"\$G[A-Z](?:GGA|RMC|GSA|GSV|VTG),[^\x00-\x1f*]*\*[0-9A-Fa-f]{2}")
+stopping = False
+
+
+def stop(_signal, _frame):
+    global stopping
+    stopping = True
+
+
+def field(tag, form, value):
+    data = struct.pack("<" + form, value)
+    return TLV.pack(tag, len(data)) + data
+
+
+def fields(data):
+    index = HEADER.size
+    values = {}
+    while index < len(data):
+        tag, length = TLV.unpack_from(data, index)
+        index += TLV.size
+        if index + length > len(data):
+            raise ValueError("truncated LOC field")
+        values[tag] = data[index:index + length]
+        index += length
+    return values
+
+
+def number(data):
+    return struct.unpack("<I", data)[0]
+
+
+class Loc:
+    def __init__(self, qrtr, *, cancelled=None):
+        self.socket = qrtr
+        self.sequence = 0
+        control = (qrtr.getsockname()[0], 0xfffffffe)
+        qrtr.sendto(struct.pack("<5I", 10, 0x10, 0, 0, 0), control)
+        deadline = time.monotonic() + 30
+        while (remaining := deadline - time.monotonic()) > 0:
+            if stopping or (cancelled is not None and cancelled()):
+                raise InterruptedError("LOC discovery cancelled")
+            qrtr.settimeout(min(remaining, 0.5))
+            try:
+                data, address = qrtr.recvfrom(4096)
+            except TimeoutError:
+                continue
+            if address == control and len(data) == 20:
+                command, service, instance, node, port = struct.unpack("<5I", data)
+                if (command, service, instance, node) == (4, 0x10, 2, 0) and port:
+                    self.peer = (node, port)
+                    return
+        raise TimeoutError("Qualcomm LOC service not found")
+
+    def receive(self):
+        data, address = self.socket.recvfrom(16384)
+        if address != self.peer or len(data) < HEADER.size:
+            return None
+        kind, sequence, message, size = HEADER.unpack_from(data)
+        if size != len(data) - HEADER.size:
+            return None
+        return kind, sequence, message, fields(data)
+
+    def request(self, message, data=b"", *, indication=False):
+        self.sequence = self.sequence % 65535 + 1
+        self.socket.sendto(HEADER.pack(0, self.sequence, message, len(data)) + data, self.peer)
+        deadline = time.monotonic() + 8
+        response = None
+        acknowledged = False
+        while not acknowledged or (indication and response is None):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"LOC request {message:#x} timed out")
+            self.socket.settimeout(remaining)
+            packet = self.receive()
+            if packet is None:
+                continue
+            kind, sequence, command, values = packet
+            if command != message:
+                continue
+            if kind == 2 and sequence == self.sequence:
+                result, error = struct.unpack("<HH", values[2])
+                if result or error:
+                    raise RuntimeError(f"LOC request {message:#x} failed ({result}/{error})")
+                acknowledged = True
+            elif kind == 4 and indication:
+                status = number(values[1])
+                if status:
+                    raise RuntimeError(f"LOC request {message:#x} returned status {status}")
+                response = values
+        return response
+
+    def read_value(self, message):
+        return number(self.request(message, indication=True)[0x10])
+
+    def restore(self, setter, getter, value):
+        self.request(setter, field(1, "I", value), indication=True)
+        if self.read_value(getter) != value:
+            raise RuntimeError(f"LOC value {getter:#x} did not restore")
+
+
+def standard_sentences(data):
+    for sentence in data.strip(b"\x00\r\n").splitlines():
+        if STANDARD_SENTENCE.fullmatch(sentence):
+            checksum = 0
+            for byte in sentence[1:-3]:
+                checksum ^= byte
+            if checksum == int(sentence[-2:], 16):
+                yield sentence + b"\r\n"
+
+
+def relay(listener, clients, loc):
+    loc.socket.settimeout(None)
+    while clients and not stopping:
+        ready, _, _ = select.select([listener, loc.socket, *clients], [], [], 0.5)
+        for client in clients.intersection(ready):
+            # This is an output-only stream. A closed connection is readable.
+            clients.remove(client)
+            client.close()
+        if listener in ready:
+            client, _ = listener.accept()
+            client.setblocking(False)
+            clients.add(client)
+        if loc.socket in ready:
+            packet = loc.receive()
+            if packet is None or packet[0] != 4 or packet[2] != NMEA:
+                continue
+            for sentence in standard_sentences(packet[3].get(1, b"")):
+                for client in tuple(clients):
+                    try:
+                        client.sendall(sentence)
+                    except OSError:
+                        clients.remove(client)
+                        client.close()
+
+
+def main(listener):
+    listener.setblocking(False)
+    try:
+        client, _ = listener.accept()
+    except BlockingIOError:
+        return
+    client.setblocking(False)
+    clients = {client}
+    try:
+        with socket.socket(socket.AF_QIPCRTR, socket.SOCK_DGRAM) as qrtr, ExitStack() as cleanup:
+            def no_clients():
+                ready, _, _ = select.select([listener, *clients], [], [], 0)
+                for pending in clients.intersection(ready):
+                    clients.remove(pending)
+                    pending.close()
+                if listener in ready:
+                    pending, _ = listener.accept()
+                    pending.setblocking(False)
+                    clients.add(pending)
+                return not clients
+
+            try:
+                loc = Loc(qrtr, cancelled=no_clients)
+            except InterruptedError:
+                return
+            if loc.read_value(GET_MODE) != 4:
+                raise RuntimeError("LOC is not in standalone mode")
+            lock = loc.read_value(GET_LOCK)
+            if lock not in (3, 4):
+                raise RuntimeError("unexpected LOC privacy lock")
+            if lock == 4:
+                cleanup.callback(loc.restore, SET_LOCK, GET_LOCK, lock)
+                loc.request(SET_LOCK, field(1, "I", 3), indication=True)
+            nmea = loc.read_value(GET_NMEA)
+            standard_mask = nmea | 0x1f
+            if standard_mask != nmea:
+                cleanup.callback(loc.restore, SET_NMEA, GET_NMEA, nmea)
+            # Sending the mask enables native sentences even when its readback was already set.
+            loc.request(SET_NMEA, field(1, "I", standard_mask), indication=True)
+            cleanup.callback(loc.request, REGISTER, field(1, "Q", 0))
+            loc.request(REGISTER, field(1, "Q", 1 << 2))
+            session = field(1, "B", 69)
+            cleanup.callback(loc.request, STOP, session)
+            loc.request(START, session + field(0x10, "I", 1) +
+                        field(0x12, "I", 1) + field(0x13, "I", 1000))
+            relay(listener, clients, loc)
+    finally:
+        for client in clients:
+            client.close()
+
+
+if __name__ == "__main__":
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        raise SystemExit("This service requires a systemd listening socket")
+    signal.signal(signal.SIGTERM, stop)
+    with socket.socket(fileno=3) as listener:
+        main(listener)

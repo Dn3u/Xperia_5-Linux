@@ -1,0 +1,262 @@
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 6184bc3..dbb2937 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -393,10 +393,13 @@ private:
+ 	void startPhaseCapture(FrameBuffer *buffer);
+ 	void phaseBufferReady(FrameBuffer *buffer);
+ 	void matchPhaseFrames();
++	struct ImageFrame;
++	struct PhaseFrame;
+ 	MediaLink *phaseMetadataLink() const;
+ 	void processFocusControls(Request *request, uint64_t timestamp);
+ 	void beginFocusScan(uint64_t timestamp, unsigned int settlingFrames);
+-	void monitorFocus(double detail, uint64_t timestamp);
++	void monitorFocus(const ImageFrame &image, const PhaseFrame &phase);
++	bool monitoringFocus() const;
+ 	void processPhaseObservation(double phase);
+ 	void processTeleFocus(const TelePdaf::Result &observation);
+ 	bool moveTeleFocus(int position);
+@@ -416,9 +419,13 @@ private:
+ 	};
+ 
+ 	struct MainFocusCheck {
++		static constexpr int step = 24;
++		static constexpr int radius = 4 * step;
++		static constexpr int extendedRadius = 7 * step;
++
+ 		int candidate = 0;
+ 		std::vector<int> positions;
+-		std::vector<double> detail;
++		std::vector<std::pair<int, double>> detail;
+ 		std::array<double, 3> samples{};
+ 		unsigned int index = 0;
+ 		unsigned int count = 0;
+@@ -462,7 +469,13 @@ private:
+ 	int32_t afPauseState_ = controls::AfPauseStateRunning;
+ 	uint64_t afPausedAt_ = 0;
+ 	std::optional<double> continuousDetail_;
++	std::optional<double> continuousPhase_;
++	std::array<double, 3> phaseReferenceSamples_{};
++	unsigned int phaseReferenceCount_ = 0;
++	unsigned int displacedSamples_ = 0;
+ 	unsigned int defocusedFrames_ = 0;
++	unsigned int darkFrames_ = 0;
++	unsigned int recoveredFrames_ = 0;
+ 	int32_t afState_ = controls::AfStateIdle;
+ 	uint64_t afStartedAt_ = 0;
+ 	unsigned int afSettlingFrames_ = 0;
+@@ -1201,8 +1214,7 @@ void SimpleCameraData::startPhaseCapture(FrameBuffer *image)
+ 	ImageFrame frame{ image->metadata().timestamp, {}, {} };
+ 	const bool scanning = afState_ == controls::AfStateScanning &&
+ 			      afPauseState_ != controls::AfPauseStatePaused;
+-	const bool monitor = afMode_ == controls::AfModeContinuous && !scanning &&
+-			     afPauseState_ == controls::AfPauseStateRunning;
++	const bool monitor = monitoringFocus();
+ 	if (!afSettlingFrames_ &&
+ 	    ((teleStride_ && scanning) || (mainStride_ && mainFocusCheck_ && scanning) ||
+ 	     ((mainStride_ || teleStride_) && monitor))) {
+@@ -1229,8 +1241,9 @@ void SimpleCameraData::phaseBufferReady(FrameBuffer *buffer)
+ 	if (meta.status == FrameMetadata::FrameSuccess &&
+ 	    meta.planes().size() == 1 && meta.planes()[0].bytesused == phaseSize_) {
+ 		PhaseFrame frame{ meta.timestamp, {}, {} };
+-		if (phaseAf_ && afState_ == controls::AfStateScanning &&
+-		    afPauseState_ != controls::AfPauseStatePaused && !afSettlingFrames_) {
++		const bool scanning = phaseAf_ && afState_ == controls::AfStateScanning &&
++				      afPauseState_ != controls::AfPauseStatePaused;
++		if (!afSettlingFrames_ && (scanning || (imx563Pdaf_ && monitoringFocus()))) {
+ 			MappedFrameBuffer mapping(buffer, MappedFrameBuffer::MapFlag::Read);
+ 			if (mapping.isValid()) {
+ 				DmaSyncer sync(buffer->planes()[0].fd, DmaSyncer::SyncType::Read);
+@@ -1286,10 +1299,8 @@ void SimpleCameraData::matchPhaseFrames()
+ 					}
+ 				}
+ 			}
+-			if (afMode_ == controls::AfModeContinuous &&
+-			    afPauseState_ == controls::AfPauseStateRunning &&
+-			    afState_ != controls::AfStateScanning && imageFrame.mainDetail)
+-				monitorFocus(*imageFrame.mainDetail, image);
++			if (monitoringFocus())
++				monitorFocus(imageFrame, phaseFrame);
+ 
+ 			imageFrames_.pop_front();
+ 			phaseFrames_.pop_front();
+@@ -1312,25 +1323,76 @@ void SimpleCameraData::resetFocusControls(const ControlList *initial)
+ 		afMode_ = initial->get(controls::AfMode).value_or(afMode_);
+ 	afState_ = controls::AfStateIdle;
+ 	afPauseState_ = controls::AfPauseStateRunning;
+-	afSettlingFrames_ = defocusedFrames_ = 0;
++	afSettlingFrames_ = defocusedFrames_ = darkFrames_ = recoveredFrames_ = 0;
+ 	continuousDetail_.reset();
++	continuousPhase_.reset();
++	phaseReferenceCount_ = displacedSamples_ = 0;
++}
++
++bool SimpleCameraData::monitoringFocus() const
++{
++	return afMode_ == controls::AfModeContinuous &&
++	       afPauseState_ == controls::AfPauseStateRunning &&
++	       (afState_ == controls::AfStateFocused || afState_ == controls::AfStateFailed);
+ }
+ 
+-void SimpleCameraData::monitorFocus(double detail, uint64_t timestamp)
++void SimpleCameraData::monitorFocus(const ImageFrame &image, const PhaseFrame &phase)
+ {
++	if (!image.mainDetail) {
++		darkFrames_ = std::min(darkFrames_ + 1, 12U);
++		recoveredFrames_ = defocusedFrames_ = displacedSamples_ = 0;
++		continuousPhase_.reset();
++		phaseReferenceCount_ = 0;
++		return;
++	}
++
++	/* A failed scan in darkness should be retried when usable image data returns. */
++	if (darkFrames_ == 12) {
++		if (++recoveredFrames_ >= 12) {
++			LOG(SimplePipeline, Info) << "PDAF recheck after scene recovery";
++			beginFocusScan(image.timestamp, 4);
++		}
++		return;
++	}
++	darkFrames_ = recoveredFrames_ = 0;
++
++	if (phase.displacement) {
++		const double value = *phase.displacement;
++		if (!continuousPhase_) {
++			phaseReferenceSamples_[phaseReferenceCount_++] = value;
++			if (phaseReferenceCount_ == phaseReferenceSamples_.size()) {
++				std::sort(phaseReferenceSamples_.begin(), phaseReferenceSamples_.end());
++				if (phaseReferenceSamples_.back() - phaseReferenceSamples_.front() <= 0.9)
++					continuousPhase_ = phaseReferenceSamples_[1];
++				phaseReferenceCount_ = 0;
++			}
++		} else if (std::abs(value - *continuousPhase_) >= 0.85) {
++			if (++displacedSamples_ == 3) {
++				LOG(SimplePipeline, Info) << "PDAF recheck after sustained phase change";
++				beginFocusScan(image.timestamp, 4);
++				return;
++			}
++		} else {
++			displacedSamples_ = 0;
++		}
++	}
++
++	const double detail = *image.mainDetail;
+ 	if (!continuousDetail_) {
+ 		continuousDetail_ = detail;
+ 		return;
+ 	}
+ 
+-	/* Do not hunt on a fixed scene or on a brief change in lighting. */
++	/* An optical change can still trigger a scan when phase is ambiguous. */
+ 	if (detail >= *continuousDetail_ * 0.8 && detail <= *continuousDetail_ * 1.25) {
+ 		defocusedFrames_ = 0;
+ 		return;
+ 	}
+ 
+-	if (++defocusedFrames_ >= 12)
+-		beginFocusScan(timestamp, 4);
++	if (++defocusedFrames_ == 12) {
++		LOG(SimplePipeline, Info) << "PDAF recheck after sustained detail change";
++		beginFocusScan(image.timestamp, 4);
++	}
+ }
+ 
+ void SimpleCameraData::beginFocusScan(uint64_t timestamp, unsigned int settlingFrames)
+@@ -1344,8 +1406,11 @@ void SimpleCameraData::beginFocusScan(uint64_t timestamp, unsigned int settlingF
+ 	afStartedAt_ = timestamp;
+ 	afSettlingFrames_ = settlingFrames;
+ 	afMoves_ = afObservations_ = afSampleCount_ = defocusedFrames_ = 0;
++	darkFrames_ = recoveredFrames_ = 0;
+ 	mainFocusCheck_.reset();
+ 	continuousDetail_.reset();
++	continuousPhase_.reset();
++	phaseReferenceCount_ = displacedSamples_ = 0;
+ 	if (imx563Pdaf_)
+ 		imx563Pdaf_->reset();
+ 	if (telePdaf_) {
+@@ -1440,13 +1505,13 @@ void SimpleCameraData::processPhaseObservation(double phase)
+ 	/* Characterised for the Xperia 5 IMX563 module and its VCM. */
+ 	const ControlInfo &travel = lens->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
+ 	if (std::abs(phase) <= 0.42) {
+-		constexpr int probeStep = 24;
+ 		const int lower = travel.min().get<int32_t>();
+ 		const int upper = travel.max().get<int32_t>();
+ 		mainFocusCheck_.emplace();
+ 		mainFocusCheck_->candidate = *actual;
+-		for (int i = -4; i <= 4; ++i) {
+-			const int position = std::clamp(*actual + i * probeStep, lower, upper);
++		for (int offset = -MainFocusCheck::radius; offset <= MainFocusCheck::radius;
++		     offset += MainFocusCheck::step) {
++			const int position = std::clamp(*actual + offset, lower, upper);
+ 			auto &positions = mainFocusCheck_->positions;
+ 			if (positions.empty() || positions.back() != position)
+ 				positions.push_back(position);
+@@ -1491,31 +1556,55 @@ void SimpleCameraData::confirmMainFocus(double detail)
+ 		return;
+ 
+ 	std::sort(check.samples.begin(), check.samples.end());
+-	check.detail.push_back(check.samples[1]);
++	check.detail.emplace_back(check.positions[check.index], check.samples[1]);
+ 	check.count = 0;
+ 	if (++check.index < check.positions.size()) {
+ 		moveMainFocus(check.positions[check.index]);
+ 		return;
+ 	}
+ 
++	std::sort(check.detail.begin(), check.detail.end());
++	const auto best = std::max_element(check.detail.begin(), check.detail.end(),
++					  [](const auto &left, const auto &right) {
++						  return left.second < right.second;
++					  });
++	const double peak = best->second;
++	const auto &left = check.detail.front();
++	const auto &right = check.detail.back();
++	const ControlInfo &travel = sensor_->focusLens()->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
++	const int lower = std::max(travel.min().get<int32_t>(),
++				   check.candidate - MainFocusCheck::extendedRadius);
++	const int upper = std::min(travel.max().get<int32_t>(),
++				   check.candidate + MainFocusCheck::extendedRadius);
++
+ 	/*
+-	 * Refine the PDAF estimate only in its immediate neighbourhood.
+-	 * Both ends of the sampled range must be softer than the maximum,
+-	 * and a maximum on the scan boundary leaves the result unconfirmed.
++	 * A broad peak can reach the edge of the initial phase-guided bracket.
++	 * Extend towards that edge within the actuator range, and only accept
++	 * focus with a clear drop in detail on both sides.
+ 	 */
+-	const auto best = std::max_element(check.detail.begin(), check.detail.end());
+-	const size_t index = best - check.detail.begin();
+-	const bool confirmed = index > 0 && index + 1 < check.detail.size() &&
+-			       *best > 1.025 * std::max(check.detail.front(), check.detail.back()) &&
+-			       *best > *(best - 1) && *best > *(best + 1);
+-	const int target = confirmed ? check.positions[index] : check.candidate;
++	const bool extendLeft = peak <= 1.025 * left.second && left.first > lower;
++	const bool extendRight = peak <= 1.025 * right.second && right.first < upper;
++	if (extendLeft || extendRight) {
++		const bool chooseLeft = extendLeft && (!extendRight || left.second >= right.second);
++		const int edge = chooseLeft ? left.first : right.first;
++		const int target = std::clamp(edge + (chooseLeft ? -MainFocusCheck::step : MainFocusCheck::step),
++					      lower, upper);
++		check.positions.push_back(target);
++		moveMainFocus(target);
++		return;
++	}
++
++	const bool confirmed = best != check.detail.begin() && best + 1 != check.detail.end() &&
++			       peak > 1.025 * std::max(left.second, right.second) &&
++			       peak > (best - 1)->second && peak > (best + 1)->second;
++	const int target = confirmed ? best->first : check.candidate;
+ 	if (!moveMainFocus(target))
+ 		return;
+ 
+ 	check.verified = confirmed;
+ 	std::ostringstream trace;
+-	for (size_t i = 0; i < check.detail.size(); ++i)
+-		trace << " " << check.positions[i] << "=" << check.detail[i];
++	for (const auto &[position, score] : check.detail)
++		trace << " " << position << "=" << score;
+ 
+ 	LOG(SimplePipeline, Info)
+ 		<< "IMX563 phase optical verification at " << check.candidate

@@ -1,0 +1,22 @@
+libcamera: ipa: convert S5K3M3 analogue gain codes to multipliers
+
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -839,6 +839,17 @@
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("ov13858", CameraSensorHelperOv13858)
+ 
++class CameraSensorHelperS5k3m3 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5k3m3()
++	{
++		/* V4L2 gain codes are expressed in steps of 1/32. */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("s5k3m3", CameraSensorHelperS5k3m3)
++
+ class CameraSensorHelperVd55g1 : public CameraSensorHelper
+ {
+ public:

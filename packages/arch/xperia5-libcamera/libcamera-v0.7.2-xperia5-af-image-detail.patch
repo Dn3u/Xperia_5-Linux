@@ -1,0 +1,131 @@
+diff --git a/src/libcamera/pipeline/simple/focus_detail.h b/src/libcamera/pipeline/simple/focus_detail.h
+new file mode 100644
+index 0000000..5466942
+--- /dev/null
++++ b/src/libcamera/pipeline/simple/focus_detail.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++
++#pragma once
++
++#include <cstdlib>
++#include <optional>
++
++namespace libcamera {
++
++/* Detail in the central regions shared by the 4032x3024 focus modes. */
++template<typename Sample>
++std::optional<double> focusDetail(const Sample &sample, unsigned int scale)
++{
++	unsigned int count = 0;
++	unsigned int light = 0;
++	unsigned int fine = 0;
++	unsigned int coarse = 0;
++	for (unsigned int y = 337; y < 419; ++y) {
++		for (unsigned int x = 430; x < 578; ++x) {
++			const int center = sample(x, y);
++			light += center;
++			fine += std::abs(2 * center - sample(x - 1, y) - sample(x + 1, y));
++			fine += std::abs(2 * center - sample(x, y - 1) - sample(x, y + 1));
++			coarse += std::abs(2 * center - sample(x - 5, y) - sample(x + 5, y));
++			coarse += std::abs(2 * center - sample(x, y - 5) - sample(x, y + 5));
++			++count;
++		}
++	}
++
++	if (light < scale * 18 * count || coarse < scale * 2 * count)
++		return {};
++	return static_cast<double>(fine) / coarse;
++}
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index dbb2937..d35ee50 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -58,6 +58,7 @@
+ #include "libcamera/internal/v4l2_subdevice.h"
+ #include "libcamera/internal/v4l2_videodevice.h"
+ 
++#include "focus_detail.h"
+ #include "imx563_pdaf.h"
+ #include "tele_pdaf.h"
+ 
+@@ -1172,25 +1173,7 @@ static std::optional<double> mainFocusDetail(Span<const uint8_t> raw,
+ 		return r0[0] + r0[3] + r1[1] + r1[2] + r2[1] + r2[2] + r3[0] + r3[3];
+ 	};
+ 
+-	unsigned int count = 0;
+-	unsigned int light = 0;
+-	unsigned int fine = 0;
+-	unsigned int coarse = 0;
+-	for (unsigned int y = 337; y < 419; ++y) {
+-		for (unsigned int x = 430; x < 578; ++x) {
+-			const int center = sample(x, y);
+-			light += center;
+-			fine += std::abs(2 * center - sample(x - 1, y) - sample(x + 1, y));
+-			fine += std::abs(2 * center - sample(x, y - 1) - sample(x, y + 1));
+-			coarse += std::abs(2 * center - sample(x - 5, y) - sample(x + 5, y));
+-			coarse += std::abs(2 * center - sample(x, y - 5) - sample(x, y + 5));
+-			++count;
+-		}
+-	}
+-
+-	if (light < 8 * 18 * count || coarse < 8 * 2 * count)
+-		return {};
+-	return static_cast<double>(fine) / coarse;
++	return focusDetail(sample, 8);
+ }
+ 
+ void SimpleCameraData::startPhaseCapture(FrameBuffer *image)
+diff --git a/src/libcamera/pipeline/simple/tele_pdaf.cpp b/src/libcamera/pipeline/simple/tele_pdaf.cpp
+index 35a7c02..d6942f8 100644
+--- a/src/libcamera/pipeline/simple/tele_pdaf.cpp
++++ b/src/libcamera/pipeline/simple/tele_pdaf.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include "tele_pdaf.h"
+ 
++#include "focus_detail.h"
++
+ #include <algorithm>
+ #include <cmath>
+ #include <limits>
+@@ -178,20 +180,19 @@ std::optional<TelePdaf::Image> TelePdaf::sampleImage(Span<const uint8_t> raw,
+ 	if (stride < imageWidth * 5 / 4 || raw.size() < size_t{ stride } * imageHeight)
+ 		return {};
+ 
+-	double brightness = 0, detail = 0, coarse = 0;
++	double brightness = 0, texture = 0;
+ 	unsigned int count = 0;
+ 	const Window &window = windows[0];
+ 	for (int y = window.top * 16; y < window.bottom * 16; y += 12) {
+ 		for (int x = window.left * 16; x < window.right * 16; x += 14) {
+ 			const uint8_t *p = raw.data() + size_t{ stride } * y + x / 4 * 5 + x % 4;
+ 			brightness += *p;
+-			detail += std::abs(2 * *p - p[-5] - p[5]);
+-			coarse += std::abs(2 * *p - p[-25] - p[25]);
++			texture += std::abs(2 * *p - p[-5] - p[5]);
+ 			++count;
+ 		}
+ 	}
+ 
+-	Image image{ {}, brightness / count, detail / count, coarse ? detail / coarse : 0 };
++	Image image{ {}, brightness / count, texture / count, 0 };
+ 	if (image.brightness < 22 || image.texture < 1.5)
+ 		return image;
+ 
+@@ -208,6 +209,13 @@ std::optional<TelePdaf::Image> TelePdaf::sampleImage(Span<const uint8_t> raw,
+ 			image.reference[y * refWidth + x] = (value + 4) / 8;
+ 		}
+ 	}
++	const auto detail = focusDetail([&image](int x, int y) {
++		return image.reference[y * refWidth + x];
++	}, 1);
++	if (detail)
++		image.detail = *detail;
++	else
++		image.reference.clear();
+ 	return image;
+ }
+ 

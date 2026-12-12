@@ -1,0 +1,35 @@
+--- a/src/transport_qseecom.c
++++ b/src/transport_qseecom.c
+@@ -18,12 +18,28 @@
+ static int alloc_shm(int fd, size_t size, struct shared_memory *memory)
+ {
+ 	struct tee_ioctl_shm_alloc_data data = { .size = size };
++	void *address;
+ 	int shmfd = ioctl(fd, TEE_IOC_SHM_ALLOC, &data);
+-	if (shmfd < 0) return -1;
+-	memory->address = mmap(NULL, data.size, PROT_READ | PROT_WRITE, MAP_SHARED, shmfd, 0);
++
++	if (shmfd < 0)
++		return -1;
++	if (data.size < size) {
++		close(shmfd);
++		errno = EIO;
++		return -1;
++	}
++	address = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, shmfd, 0);
++	int saved_errno = errno;
++
+ 	close(shmfd);
+-	if (memory->address == MAP_FAILED) return -1;
+-	memory->id = data.id; memory->size = data.size; memset(memory->address, 0, data.size);
++	if (address == MAP_FAILED) {
++		errno = saved_errno;
++		return -1;
++	}
++	memory->address = address;
++	memory->id = data.id;
++	memory->size = size;
++	memset(address, 0, size);
+ 	return 0;
+ }
+ 

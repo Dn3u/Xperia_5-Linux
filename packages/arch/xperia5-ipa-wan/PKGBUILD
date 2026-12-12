@@ -1,0 +1,14 @@
+pkgname=xperia5-ipa-wan
+pkgver=6.18.64
+pkgrel=796.1
+pkgdesc='Xperia 5 IPA 4.1 WAN module for the 6.18.64-Xperia5 kernel'
+arch=(aarch64)
+license=(GPL-2.0-only)
+depends=('xperia5-modules=6.18.64-796.1')
+options=(!strip !debug)
+source=(ipa.ko)
+
+package() {
+    install -Dm644 "$srcdir/ipa.ko" "$pkgdir/usr/lib/modules/6.18.64-Xperia5/updates/xperia5/ipa.ko"
+}
+sha256sums=('c69e6b1b7eae0ede2f4b5a1c45e6372a75e4d42785dbf1aba8b58ff8e9414882')

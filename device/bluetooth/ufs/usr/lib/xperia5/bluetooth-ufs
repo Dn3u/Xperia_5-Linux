@@ -1,0 +1,45 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+
+driver=/sys/bus/serial/drivers/hci_uart_qca
+stock=/run/xperia5-firmware/bluetooth/image
+read -r firmware </sys/module/firmware_class/parameters/path || [ -n "${firmware:-}" ]
+
+# Only reprobe once the kernel's search path resolves to the mounted stock files.
+for file in crbtfw21.tlv crnv21.bin; do
+    [ "$firmware/qca/$file" -ef "$stock/$file" ] || {
+        printf '%s\n' "Bluetooth firmware not available from bluetooth_b: $file" >&2
+        exit 1
+    }
+done
+
+controller_ready() {
+    for hci in "$device"/bluetooth/hci*; do
+        [ -d "$hci" ] || continue
+        timeout 2 btmgmt --index "${hci##*/}" info |
+            grep -q "^${hci##*/}:.*Primary controller" && return 0
+    done
+    return 1
+}
+
+for device in /sys/bus/serial/devices/*; do
+    [ -r "$device/of_node/compatible" ] || continue
+    tr '\000' '\n' <"$device/of_node/compatible" | grep -Fxq qcom,wcn3998-bt || continue
+
+    controller_ready && exit 0
+    name=${device##*/}
+    if [ -L "$driver/$name" ]; then
+        printf '%s\n' "$name" >"$driver/unbind"
+    fi
+    printf '%s\n' "$name" >"$driver/bind"
+
+    for attempt in 1 2 3 4 5; do
+        controller_ready && exit 0
+        sleep 1
+    done
+    printf '%s\n' 'Bluetooth controller did not finish initializing' >&2
+    exit 1
+done
+printf '%s\n' 'Xperia 5 Bluetooth serial device unavailable' >&2
+exit 1

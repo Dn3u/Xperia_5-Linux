@@ -1,0 +1,8 @@
+#!/bin/sh
+# Supply only the KInfoCenter memory query using Linux's procfs counters.
+if [ "$#" -eq 3 ] && [ "$1" = --type ] && [ "$2" = memory ] && [ "$3" = --quiet ]; then
+    exec /usr/bin/free -h
+fi
+
+# No DMI table is provided by the device tree boot firmware.
+exit 1

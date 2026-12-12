@@ -1,0 +1,119 @@
+gstreamer: expose camera identity and orientation and prefer a desk-friendly preview
+
+diff --git a/src/gstreamer/gstlibcameraprovider.cpp b/src/gstreamer/gstlibcameraprovider.cpp
+--- a/src/gstreamer/gstlibcameraprovider.cpp
++++ b/src/gstreamer/gstlibcameraprovider.cpp
+@@ -60,6 +60,10 @@
+ 
+ 	g_object_set(source, "camera-name", GST_LIBCAMERA_DEVICE(device)->name, nullptr);
+ 
++	/* A desktop device monitor normally opens the camera for preview. */
++	g_autoptr(GstPad) srcpad = gst_element_get_static_pad(source, "src");
++	g_object_set(srcpad, "stream-role", static_cast<gint>(StreamRole::Viewfinder), nullptr);
++
+ 	return source;
+ }
+ 
+@@ -146,6 +150,10 @@
+ 	}
+ 
+ 	g_autoptr(GstStructure) props = gst_structure_new_empty("camera-properties");
++	gst_structure_set(props,
++			  "device.api", G_TYPE_STRING, "libcamera",
++			  "device.path", G_TYPE_STRING, name,
++			  nullptr);
+ 	for (const auto &[key, value] : camera->properties()) {
+ 		const ControlId *id = properties::properties.at(key);
+ 
+diff --git a/src/gstreamer/gstlibcamerasrc.cpp b/src/gstreamer/gstlibcamerasrc.cpp
+--- a/src/gstreamer/gstlibcamerasrc.cpp
++++ b/src/gstreamer/gstlibcamerasrc.cpp
+@@ -603,6 +603,13 @@
+ 		if (gst_caps_is_empty(caps))
+ 			return false;
+ 
++		/*
++		 * Prefer an HD preview when no size was fixed downstream.
++		 * A fixed downstream size still wins during caps fixation.
++		 */
++		if (gst_libcamera_pad_get_role(srcpad) == StreamRole::Viewfinder)
++			stream_cfg.size = stream_cfg.size.boundedTo({ 1280, 720 });
++
+ 		/* Fixate caps and configure the stream. */
+ 		caps = gst_caps_make_writable(caps);
+ 		gst_libcamera_configure_stream_from_caps(stream_cfg, caps, &transfer[i]);
+@@ -811,6 +818,32 @@
+ 	/* Resume the task for another iteration if needed. */
+ 	if (doResume)
+ 		gst_task_resume(self->task);
++}
++
++/* Convert the negotiated buffer orientation into the correction for display. */
++static const char *
++orientationTag(Orientation orientation)
++{
++	switch (orientation) {
++	case Orientation::Rotate0:
++		return "rotate-0";
++	case Orientation::Rotate0Mirror:
++		return "flip-rotate-0";
++	case Orientation::Rotate180:
++		return "rotate-180";
++	case Orientation::Rotate180Mirror:
++		return "flip-rotate-180";
++	case Orientation::Rotate90Mirror:
++		return "flip-rotate-270";
++	case Orientation::Rotate270:
++		return "rotate-90";
++	case Orientation::Rotate270Mirror:
++		return "flip-rotate-90";
++	case Orientation::Rotate90:
++		return "rotate-270";
++	}
++
++	return "rotate-0";
+ }
+ 
+ static void
+@@ -913,6 +946,11 @@
+ 		GstSegment segment;
+ 		gst_segment_init(&segment, GST_FORMAT_TIME);
+ 		gst_pad_push_event(srcpad, gst_event_new_segment(&segment));
++
++		GstTagList *tags = gst_tag_list_new(GST_TAG_IMAGE_ORIENTATION,
++						    orientationTag(state->config_->orientation),
++						    nullptr);
++		gst_pad_push_event(srcpad, gst_event_new_tag(tags));
+ 	}
+ 
+ 	ret = state->cam_->start(&state->initControls_);
+diff --git a/src/gstreamer/gstlibcamera-utils.cpp b/src/gstreamer/gstlibcamera-utils.cpp
+--- a/src/gstreamer/gstlibcamera-utils.cpp
++++ b/src/gstreamer/gstlibcamera-utils.cpp
+@@ -445,7 +445,7 @@
+ 
+ 	/*
+ 	 * These are delta weight computed from:
+-	 *   ABS(width - stream_cfg.size.width) * ABS(height - stream_cfg.size.height)
++	 *   ABS(width - stream_cfg.size.width) + ABS(height - stream_cfg.size.height)
+ 	 */
+ 	guint best_fixed_delta = G_MAXUINT;
+ 	guint best_in_range_delta = G_MAXUINT;
+@@ -464,7 +464,7 @@
+ 			gst_structure_get_int(s, "width", &width);
+ 			gst_structure_get_int(s, "height", &height);
+ 
+-			delta = ABS(width - (gint)stream_cfg.size.width) * ABS(height - (gint)stream_cfg.size.height);
++			delta = ABS(width - (gint)stream_cfg.size.width) + ABS(height - (gint)stream_cfg.size.height);
+ 
+ 			if (delta < best_fixed_delta) {
+ 				best_fixed_delta = delta;
+@@ -476,7 +476,7 @@
+ 			gst_structure_get_int(s, "width", &width);
+ 			gst_structure_get_int(s, "height", &height);
+ 
+-			delta = ABS(width - (gint)stream_cfg.size.width) * ABS(height - (gint)stream_cfg.size.height);
++			delta = ABS(width - (gint)stream_cfg.size.width) + ABS(height - (gint)stream_cfg.size.height);
+ 
+ 			if (delta < best_in_range_delta) {
+ 				best_in_range_delta = delta;

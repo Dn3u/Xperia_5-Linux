@@ -1,0 +1,18 @@
+[Unit]
+Description=Quiesce Xperia 5 sensor services during system sleep
+ConditionPathExists=/sys/firmware/devicetree/base/reserved-memory/sdsp-fastrpc-pool/no-map
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=xperia5-sensors-sleep
+RuntimeDirectoryMode=0700
+ExecStart=/usr/libexec/xperia5-sensors-sleep prepare
+ExecStopPost=/usr/libexec/xperia5-sensors-sleep restore
+TimeoutStartSec=85s
+TimeoutStopSec=85s
+
+[Install]
+RequiredBy=sleep.target

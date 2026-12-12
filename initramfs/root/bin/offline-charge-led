@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Sourced by the offline charging initramfs.
+
+charge_led_color() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ "$1" -lt 20 ]; then
+        printf 'red\n'
+    elif [ "$1" -lt 80 ]; then
+        printf 'yellow\n'
+    elif [ "$1" -le 100 ]; then
+        printf 'green\n'
+    else
+        return 1
+    fi
+}
+
+charge_led_off() {
+    printf 'none\n' >"$1/trigger" &&
+        printf '0\n' >"$1/brightness"
+}
+
+charge_led_set() (
+    led=$1
+    color=$2
+    [ "$(cat "$led/multi_index")" = 'red green blue' ] || exit 1
+    read -r max <"$led/max_brightness" || exit 1
+    case "$max" in ''|*[!0-9]*) exit 1 ;; esac
+    charge_led_off "$led" || exit 1
+
+    case "$color" in
+        red) intensity="$max 0 0" ;;
+        yellow) intensity="$max $max 0" ;;
+        green) intensity="0 $max 0" ;;
+        *) exit 1 ;;
+    esac
+    printf '%s\n' "$intensity" >"$led/multi_intensity" || exit 1
+    if [ "$color" = green ]; then
+        printf '%d\n' "$((max / 4))" >"$led/brightness"
+        exit
+    fi
+
+    # Duplicate levels with a zero-length step for Qualcomm LPG.
+    if printf 'pattern\n' >"$led/trigger" && [ -w "$led/hw_pattern" ]; then
+        pattern=
+        for step in 0 1 2 4 7 11 16 22 30 39 49 60 72 84 95 104 110 114 116 \
+                114 110 104 95 84 72 60 49 39 30 22 16 11 7 4 2 1 0; do
+            level=$((step * max / 511))
+            pattern="${pattern:+$pattern }$level 70 $level 0"
+        done
+        if printf '%s\n' "$pattern" >"$led/hw_pattern" &&
+                printf '%s\n' -1 >"$led/repeat"; then
+            exit 0
+        fi
+    fi
+
+    # A steady indicator remains usable if the hardware LUT is unavailable.
+    charge_led_off "$led" &&
+        printf '%d\n' "$((max / 4))" >"$led/brightness"
+)

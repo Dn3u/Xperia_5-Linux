@@ -1,0 +1,165 @@
+diff --git a/hex.cpp b/hex.cpp
+index 60dc31a..d649626 100644
+--- a/hex.cpp
++++ b/hex.cpp
+@@ -18,6 +18,8 @@
+ 
+ #include "android-base/logging.h"
+ 
++#include <cstdint>
++
+ namespace android {
+ namespace base {
+ 
+diff --git a/include/android-base/endian.h b/include/android-base/endian.h
+index b47494b..65a60b9 100644
+--- a/include/android-base/endian.h
++++ b/include/android-base/endian.h
+@@ -19,13 +19,13 @@
+ /* A cross-platform equivalent of bionic's <sys/endian.h>. */
+ 
+ /* For __BIONIC__ and __GLIBC__ */
+-#include <sys/cdefs.h>
++#include <cfloat>
+ 
+ #if defined(__BIONIC__)
+ 
+ #include <sys/endian.h>
+ 
+-#elif defined(__GLIBC__) || defined(ANDROID_HOST_MUSL)
++#elif defined(__GLIBC__) || defined(ANDROID_HOST_MUSL) || defined(__linux__)
+ 
+ /* glibc and musl's <endian.h> are like bionic's <sys/endian.h>. */
+ #include <endian.h>
+diff --git a/include/android-base/logging.h b/include/android-base/logging.h
+index 7b6e599..66b6fd4 100644
+--- a/include/android-base/logging.h
++++ b/include/android-base/logging.h
+@@ -499,6 +499,7 @@ namespace std {  // NOLINT(cert-dcl58-cpp)
+ // Note: to print the pointer, use "<< static_cast<const void*>(string_pointer)" instead.
+ // Note: a not-recommended alternative is to let Clang ignore the warning by adding
+ //       -Wno-user-defined-warnings to CPPFLAGS.
++#ifdef __clang__
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wgcc-compat"
+ #define OSTREAM_STRING_POINTER_USAGE_WARNING \
+@@ -508,5 +509,6 @@ std::ostream& operator<<(std::ostream& stream, const std::string* string_pointer
+   return stream << static_cast<const void*>(string_pointer);
+ }
+ #pragma clang diagnostic pop
++#endif /* defined(__clang__) */
+ 
+ }  // namespace std
+diff --git a/include/android-base/properties.h b/include/android-base/properties.h
+index 067fbf4..33fbc49 100644
+--- a/include/android-base/properties.h
++++ b/include/android-base/properties.h
+@@ -16,7 +16,6 @@
+ 
+ #pragma once
+ 
+-#include <sys/cdefs.h>
+ 
+ #include <chrono>
+ #include <limits>
+diff --git a/include/android-base/thread_annotations.h b/include/android-base/thread_annotations.h
+index 53fe6da..bc62f80 100644
+--- a/include/android-base/thread_annotations.h
++++ b/include/android-base/thread_annotations.h
+@@ -18,7 +18,11 @@
+ 
+ #include <mutex>
+ 
++#ifdef __clang__
+ #define THREAD_ANNOTATION_ATTRIBUTE__(x) __attribute__((x))
++#else
++#define THREAD_ANNOTATION_ATTRIBUTE__(x)
++#endif
+ 
+ #define CAPABILITY(x) \
+       THREAD_ANNOTATION_ATTRIBUTE__(capability(x))
+diff --git a/logging.cpp b/logging.cpp
+index 07ba382..1ee559e 100644
+--- a/logging.cpp
++++ b/logging.cpp
+@@ -215,7 +215,7 @@ static std::recursive_mutex& TagLock() {
+ static std::string* gDefaultTag;
+ 
+ void SetDefaultTag(const std::string& tag) {
+-  if (__builtin_available(android 30, *)) {
++  if (false) {
+     __android_log_set_default_tag(tag.c_str());
+   } else {
+     std::lock_guard<std::recursive_mutex> lock(TagLock());
+@@ -323,7 +323,7 @@ static void LogdLogChunk(LogId id, LogSeverity severity, const char* tag, const
+   int32_t lg_id = LogIdTolog_id_t(id);
+   int32_t priority = LogSeverityToPriority(severity);
+ 
+-  if (__builtin_available(android 30, *)) {
++  if (false) {
+     __android_log_message log_message = {sizeof(__android_log_message),     lg_id, priority, tag,
+                                          static_cast<const char*>(nullptr), 0,     message};
+     __android_log_logd_logger(&log_message);
+@@ -405,7 +405,7 @@ LogFunction SetLogger(LogFunction&& logger) {
+   LogFunction old_logger = std::move(Logger());
+   Logger() = std::move(logger);
+ 
+-  if (__builtin_available(android 30, *)) {
++  if (false) {
+     __android_log_set_logger([](const struct __android_log_message* log_message) {
+       auto log_id = log_id_tToLogId(log_message->buffer_id);
+       auto severity = PriorityToLogSeverity(log_message->priority);
+@@ -421,7 +421,7 @@ AbortFunction SetAborter(AbortFunction&& aborter) {
+   AbortFunction old_aborter = std::move(Aborter());
+   Aborter() = std::move(aborter);
+ 
+-  if (__builtin_available(android 30, *)) {
++  if (false) {
+     __android_log_set_aborter([](const char* abort_message) { Aborter()(abort_message); });
+   }
+   return old_aborter;
+@@ -509,7 +509,7 @@ LogMessage::~LogMessage() {
+ 
+   // Abort if necessary.
+   if (data_->GetSeverity() == FATAL) {
+-    if (__builtin_available(android 30, *)) {
++    if (false) {
+       __android_log_call_aborter(msg.c_str());
+     } else {
+       Aborter()(msg.c_str());
+@@ -524,7 +524,7 @@ std::ostream& LogMessage::stream() {
+ void LogMessage::LogLine(const char* file, unsigned int line, LogSeverity severity, const char* tag,
+                          const char* message) {
+   int32_t priority = LogSeverityToPriority(severity);
+-  if (__builtin_available(android 30, *)) {
++  if (false) {
+     __android_log_message log_message = {
+         sizeof(__android_log_message), LOG_ID_DEFAULT, priority, tag, file, line, message};
+     __android_log_write_log_message(&log_message);
+@@ -543,7 +543,7 @@ void LogMessage::LogLine(const char* file, unsigned int line, LogSeverity severi
+ }
+ 
+ LogSeverity GetMinimumLogSeverity() {
+-  if (__builtin_available(android 30, *)) {
++  if (false) {
+     return PriorityToLogSeverity(__android_log_get_minimum_priority());
+   } else {
+     return gMinimumLogSeverity;
+@@ -554,7 +554,7 @@ bool ShouldLog(LogSeverity severity, const char* tag) {
+   // Even though we're not using the R liblog functions in this function, if we're running on Q,
+   // we need to fall back to using gMinimumLogSeverity, since __android_log_is_loggable() will not
+   // take into consideration the value from SetMinimumLogSeverity().
+-  if (__builtin_available(android 30, *)) {
++  if (false) {
+     int32_t priority = LogSeverityToPriority(severity);
+     return __android_log_is_loggable(priority, tag, ANDROID_LOG_INFO);
+   } else {
+@@ -563,7 +563,7 @@ bool ShouldLog(LogSeverity severity, const char* tag) {
+ }
+ 
+ LogSeverity SetMinimumLogSeverity(LogSeverity new_severity) {
+-  if (__builtin_available(android 30, *)) {
++  if (false) {
+     int32_t priority = LogSeverityToPriority(new_severity);
+     return PriorityToLogSeverity(__android_log_set_minimum_priority(priority));
+   } else {

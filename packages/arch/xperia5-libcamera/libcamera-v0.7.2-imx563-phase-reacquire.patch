@@ -1,0 +1,135 @@
+libcamera: simple: reacquire IMX563 phase from defocused positions
+
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -406,7 +406,8 @@
+ 	void processTeleFocus(const TelePdaf::Result &observation);
+ 	bool moveTeleFocus(int position);
+ 	void confirmMainFocus(double detail);
+-	bool moveMainFocus(int position);
++	bool moveMainFocus(int position, bool countMove = true);
++	void probeMainPhase();
+ 
+ 	struct PhaseFrame {
+ 		uint64_t timestamp;
+@@ -449,6 +450,13 @@
+ 		std::vector<std::pair<int, double>> measurements;
+ 	};
+ 
++	struct MainPhaseSearch {
++		static constexpr unsigned int waitFrames = 18;
++		int initial = 0;
++		std::array<int, 4> positions{};
++		unsigned int next = 0;
++	};
++
+ 	static constexpr unsigned int kPhaseBufferCount = 4;
+ 	MediaLink *phaseLink_ = nullptr;
+ 	std::unique_ptr<V4L2VideoDevice> phaseVideo_;
+@@ -465,6 +473,8 @@
+ 	unsigned int teleStride_ = 0;
+ 	unsigned int mainStride_ = 0;
+ 	std::optional<MainFocusCheck> mainFocusCheck_;
++	std::optional<MainPhaseSearch> mainPhaseSearch_;
++	unsigned int mainPhaseWait_ = 0;
+ 	double teleBrightness_ = 0;
+ 	double teleTexture_ = 0;
+ 	TeleFocusSearch teleFocus_;
+@@ -1279,8 +1289,12 @@
+ 					if (mainFocusCheck_) {
+ 						if (imageFrame.mainDetail)
+ 							confirmMainFocus(*imageFrame.mainDetail);
+-					} else if (phaseFrame.displacement) {
+-						processPhaseObservation(*phaseFrame.displacement);
++					} else {
++						if (phaseFrame.displacement)
++							processPhaseObservation(*phaseFrame.displacement);
++						if (afState_ == controls::AfStateScanning && !mainFocusCheck_ &&
++						    !afMoves_ && ++mainPhaseWait_ >= MainPhaseSearch::waitFrames)
++							probeMainPhase();
+ 					}
+ 				}
+ 			}
+@@ -1393,6 +1407,8 @@
+ 	afMoves_ = afObservations_ = afSampleCount_ = defocusedFrames_ = 0;
+ 	darkFrames_ = recoveredFrames_ = 0;
+ 	mainFocusCheck_.reset();
++	mainPhaseSearch_.reset();
++	mainPhaseWait_ = 0;
+ 	continuousDetail_.reset();
+ 	continuousPhase_.reset();
+ 	phaseReferenceCount_ = displacedSamples_ = 0;
+@@ -1460,6 +1476,8 @@
+ 		if (mainFocusCheck_) {
+ 			moveMainFocus(mainFocusCheck_->candidate);
+ 			mainFocusCheck_.reset();
++		} else if (mainPhaseSearch_ && !afMoves_) {
++			moveMainFocus(mainPhaseSearch_->initial, false);
+ 		}
+ 		afSettlingFrames_ = 0;
+ 		LOG(SimplePipeline, Info) << sensor_->model() << " PDAF scan timed out";
+@@ -1518,6 +1536,8 @@
+ 	const int delta = std::clamp<int>(std::lround(-phase * 76), -145, 145);
+ 	const int next = std::clamp(*actual + delta, travel.min().get<int32_t>(),
+ 				    travel.max().get<int32_t>());
++	if (next == *actual && !afMoves_)
++		return;
+ 	if (afMoves_ == 6 || next == *actual) {
+ 		afState_ = controls::AfStateFailed;
+ 		return;
+@@ -1529,14 +1549,53 @@
+ 		<< "IMX563 phase " << phase << " moves lens from " << *actual << " to " << next;
+ }
+ 
+-bool SimpleCameraData::moveMainFocus(int position)
++void SimpleCameraData::probeMainPhase()
++{
++	mainPhaseWait_ = 0;
++	CameraLens *lens = sensor_->focusLens();
++	if (!mainPhaseSearch_) {
++		const auto actual = lens->focusPosition();
++		if (!actual) {
++			afState_ = controls::AfStateFailed;
++			return;
++		}
++
++		auto &search = mainPhaseSearch_.emplace();
++		search.initial = *actual;
++		const ControlInfo &travel = lens->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
++		const int lower = travel.min().get<int32_t>();
++		const int upper = travel.max().get<int32_t>();
++		/* Sample the middle of each quarter of the calibrated travel. */
++		for (unsigned int i = 0; i < search.positions.size(); ++i)
++			search.positions[i] = lower + (upper - lower) * (2 * i + 1) /
++							 (2 * search.positions.size());
++		std::stable_sort(search.positions.begin(), search.positions.end(),
++				 [actual](int a, int b) {
++					 return std::abs(a - *actual) < std::abs(b - *actual);
++				 });
++	}
++
++	auto &search = *mainPhaseSearch_;
++	while (search.next < search.positions.size()) {
++		const int position = search.positions[search.next++];
++		if (std::abs(position - search.initial) < MainFocusCheck::step)
++			continue;
++		LOG(SimplePipeline, Debug) << "IMX563 seeking usable phase at " << position;
++		afSampleCount_ = 0;
++		moveMainFocus(position, false);
++		return;
++	}
++}
++
++bool SimpleCameraData::moveMainFocus(int position, bool countMove)
+ {
+ 	if (sensor_->focusLens()->setFocusPosition(position) < 0) {
+ 		afState_ = controls::AfStateFailed;
+ 		return false;
+ 	}
+ 
+-	++afMoves_;
++	if (countMove)
++		++afMoves_;
+ 	afSettlingFrames_ = 5;
+ 	imx563Pdaf_->reset();
+ 	return true;

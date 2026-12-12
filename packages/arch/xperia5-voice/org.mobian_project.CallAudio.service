@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.mobian_project.CallAudio
+Exec=/bin/sh -c "if [ -x /usr/libexec/xperia5-callaudio ]; then exec /usr/libexec/xperia5-callaudio; else exec /usr/bin/callaudiod; fi"

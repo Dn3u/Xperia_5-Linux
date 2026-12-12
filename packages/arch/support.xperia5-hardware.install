@@ -1,0 +1,26 @@
+_xperia5_tuned_config=/etc/tuned/ppd.conf
+_xperia5_tuned_defaults=/usr/share/xperia5/tuned/ppd.conf
+_xperia5_tuned_original=/var/lib/xperia5-hardware/tuned-ppd.original
+
+post_install() {
+    local package_info
+    [[ -f $_xperia5_tuned_config && ! -L $_xperia5_tuned_config ]] || return 0
+    cmp -s "$_xperia5_tuned_config" "$_xperia5_tuned_defaults" && return 0
+    package_info=$(LC_ALL=C pacman -Qii tuned-ppd) || return
+    # Pacman validates the file against the installed vendor package's backup checksum.
+    [[ $package_info == *"$_xperia5_tuned_config [unmodified]"* ]] || return 0
+    install -D -m 0644 "$_xperia5_tuned_config" "$_xperia5_tuned_original" &&
+        install -m 0644 "$_xperia5_tuned_defaults" "$_xperia5_tuned_config"
+}
+
+post_upgrade() {
+    post_install
+}
+
+pre_remove() {
+    if [[ -f $_xperia5_tuned_original && ! -L $_xperia5_tuned_config ]] &&
+        cmp -s "$_xperia5_tuned_config" "$_xperia5_tuned_defaults"; then
+        install -m 0644 "$_xperia5_tuned_original" "$_xperia5_tuned_config" || return
+    fi
+    rm -f "$_xperia5_tuned_original"
+}

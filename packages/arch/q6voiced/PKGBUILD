@@ -1,0 +1,35 @@
+pkgname=q6voiced
+pkgver=0.2.1+g2106175
+pkgrel=5
+pkgdesc='Open the Qualcomm QDSP6 voice PCM during a ModemManager or oFono call'
+arch=(aarch64)
+url='https://gitlab.postmarketos.org/postmarketOS/q6voiced'
+license=(MIT)
+depends=(alsa-lib dbus)
+makedepends=(meson ninja pkgconf)
+_commit=21061751b80850e37de371d61a039cc2297999e0
+source=("$pkgname-$_commit.tar.gz::$url/-/archive/$_commit/$pkgname-$_commit.tar.gz"
+        start-hostless-pcm.patch analog-headset-routing-candidate.patch host-proxy-routing-candidate.patch
+        headset-call-mic-gain.patch)
+sha256sums=('c19991c7da9da65f6ba77c91cc205d756dc86641ea53e2209b1214a3aef99a12'
+            'd07a3c34c1cf389e5ee88575cbfd1c84caa165c2b54f83c15738861688ea75c1'
+            '24f4e7200e096630d06e625f6d9ae2f03900bf25dddb9620affffb082093edb8'
+            'ff1f4fe04f856b11bbf52332d0ac073abe69b32accf4760514aee9b0fae924b6'
+            '09ef6ba7faa221e662ee8dd220a49998b9d49bb375b9e3e0bcdf4900f6985076')
+
+prepare() {
+    patch -d "$pkgname-$_commit" -p1 -i "$srcdir/start-hostless-pcm.patch"
+    patch -d "$pkgname-$_commit" -p1 -i "$srcdir/analog-headset-routing-candidate.patch"
+    patch -d "$pkgname-$_commit" -p1 -i "$srcdir/host-proxy-routing-candidate.patch"
+    patch -d "$pkgname-$_commit" -p1 -i "$srcdir/headset-call-mic-gain.patch"
+}
+
+build() {
+    arch-meson "$pkgname-$_commit" build -Dopenrc=disabled -Dsystemd=enabled
+    meson compile -C build -j 14
+}
+
+package() {
+    meson install --no-rebuild -C build --destdir "$pkgdir"
+    install -Dm644 "$pkgname-$_commit/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

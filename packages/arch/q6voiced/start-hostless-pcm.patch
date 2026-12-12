@@ -1,0 +1,67 @@
+--- a/q6voiced.c
++++ b/q6voiced.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include <stdbool.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <dbus/dbus.h>
+ #include <string.h>
+ #include <alsa/asoundlib.h>
+@@ -10,8 +11,38 @@
+ 	snd_pcm_t *tx, *rx;
+ };
+ 
++static int start_hostless_pcm(snd_pcm_t *pcm)
++{
++	snd_pcm_sw_params_t *params;
++	snd_pcm_uframes_t boundary;
++	int err;
++
++	snd_pcm_sw_params_alloca(&params);
++	err = snd_pcm_sw_params_current(pcm, params);
++	if (err < 0)
++		return err;
++	err = snd_pcm_sw_params_get_boundary(params, &boundary);
++	if (err < 0)
++		return err;
++
++	/* The DSP transfers the samples internally. There is no host ring data. */
++	err = snd_pcm_sw_params_set_stop_threshold(pcm, params, boundary);
++	if (err < 0)
++		return err;
++	err = snd_pcm_sw_params(pcm, params);
++	if (err < 0)
++		return err;
++	err = snd_pcm_prepare(pcm);
++	if (err < 0)
++		return err;
++
++	return snd_pcm_start(pcm);
++}
++
+ static void q6voiced_open(struct q6voiced *v)
+ {
++	const char *start_pcm = getenv("Q6VOICED_START_PCM");
++	int err;
+ 	if (v->tx)
+ 		return; /* Already active */
+ 
+@@ -32,6 +63,17 @@
+ 		goto error;
+ 	}
+ 
++	if (start_pcm && strcmp(start_pcm, "1") == 0) {
++		err = start_hostless_pcm(v->tx);
++		if (!err)
++			err = start_hostless_pcm(v->rx);
++		if (err < 0) {
++			fprintf(stderr, "Failed to start hostless PCM: %s\n",
++				snd_strerror(err));
++			goto error;
++		}
++	}
++
+ 	printf("PCM devices were opened.\n");
+ 	return;
+ 

@@ -1,0 +1,48 @@
+#!/bin/bash
+# Recover the Xperia's initramfs gadget once, after Type-C has settled.
+set -eu
+
+udc=/sys/class/udc/a600000.usb
+gadget=/sys/kernel/config/usb_gadget/x5
+port=/sys/class/typec/port0
+net=/sys/class/net/usb0
+
+attached_gadget() {
+    [[ -d /sys/class/typec/port0-partner ]] &&
+        [[ $(cat "$port/data_role") == *'[device]'* ]] &&
+        [[ $(cat "$port/power_role") == *'[sink]'* ]] &&
+        [[ $(cat "$gadget/UDC") == a600000.usb ]] &&
+        [[ -w "$udc/soft_connect" ]]
+}
+
+startup_problem() {
+    local state
+
+    state=$(cat "$udc/state") || return 1
+    case $state in
+        'not attached'|attached|powered|default|addressed)
+            printf 'unconfigured (%s)\n' "$state"
+            ;;
+        configured)
+            [[ $(cat "$udc/current_speed") == super-speed ]] &&
+                [[ $(cat "$net/carrier" 2>/dev/null) == 1 ]] &&
+                [[ $(cat "$net/statistics/tx_bytes" 2>/dev/null) == 0 ]] &&
+                (( $(cat "$net/statistics/rx_packets" 2>/dev/null) >= 3 )) &&
+                echo tx-stalled
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+attached_gadget || exit 0
+initial=$(startup_problem) || exit 0
+sleep 2
+attached_gadget || exit 0
+[[ $(startup_problem) == "$initial" ]] || exit 0
+
+printf 'USB startup recovery: %s\n' "$initial"
+printf 'disconnect\n' >"$udc/soft_connect"
+sleep .7
+# Restore the pull-up after a successful disconnect. The role switch and UDC
+# will handle a cable removal during the interval.
+printf 'connect\n' >"$udc/soft_connect"

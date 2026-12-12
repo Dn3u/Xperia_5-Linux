@@ -1,0 +1,74 @@
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -479,6 +479,9 @@
+ 	double teleTexture_ = 0;
+ 	TeleFocusSearch teleFocus_;
+ 	int32_t afMode_ = controls::AfModeContinuous;
++	float maxLensDioptres_ = 0.0f;
++	std::optional<float> initialManualPosition_;
++	std::optional<int> manualTarget_;
+ 	int32_t afPauseState_ = controls::AfPauseStateRunning;
+ 	uint64_t afPausedAt_ = 0;
+ 	std::optional<double> continuousDetail_;
+@@ -783,9 +786,14 @@
+ 	phaseAf_ = imx563Pdaf_ || telePdaf_;
+ 	if (phaseAf_) {
+ 		ControlInfoMap::Map controlsMap(controlInfo_.begin(), controlInfo_.end());
++		/* Reciprocal of Sony's specified closest focus distance (metres). */
++		maxLensDioptres_ = telePdaf_ ? 2.5f : 10.0f;
+ 		const ControlValue modes[] = {
+-			int32_t{ controls::AfModeAuto }, int32_t{ controls::AfModeContinuous },
++			int32_t{ controls::AfModeManual }, int32_t{ controls::AfModeAuto },
++			int32_t{ controls::AfModeContinuous },
+ 		};
++		controlsMap.emplace(&controls::LensPosition,
++				    ControlInfo(0.0f, maxLensDioptres_, 0.0f));
+ 		controlsMap.emplace(&controls::AfMode,
+ 				    ControlInfo(modes, controls::AfModeContinuous));
+ 		controlsMap.emplace(&controls::AfPause, ControlInfo(controls::AfPauseValues));
+@@ -1320,6 +1328,9 @@
+ 	afMode_ = controls::AfModeContinuous;
+ 	if (initial)
+ 		afMode_ = initial->get(controls::AfMode).value_or(afMode_);
++	initialManualPosition_ = initial && afMode_ == controls::AfModeManual
++		? initial->get(controls::LensPosition) : std::nullopt;
++	manualTarget_.reset();
+ 	afState_ = controls::AfStateIdle;
+ 	afPauseState_ = controls::AfPauseStateRunning;
+ 	afSettlingFrames_ = defocusedFrames_ = darkFrames_ = recoveredFrames_ = 0;
+@@ -1434,7 +1445,34 @@
+ 		mainFocusCheck_.reset();
+ 	}
+ 
+-	if (afMode_ == controls::AfModeContinuous) {
++	CameraLens *lens = sensor_->focusLens();
++	const ControlInfo &travel = lens->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
++	const int low = travel.min().get<int32_t>();
++	const int high = travel.max().get<int32_t>();
++	/* The actuator maps this range to the module's factory far/near DACs. */
++	if (const auto code = lens->focusPosition()) {
++		const float fraction = static_cast<float>(std::clamp(*code, low, high) - low)
++				       / (high - low);
++		request->_d()->metadata().set(controls::LensPosition, fraction * maxLensDioptres_);
++	}
++
++	if (afMode_ == controls::AfModeManual) {
++		auto position = request->controls().get(controls::LensPosition);
++		if (!position)
++			position = initialManualPosition_;
++		initialManualPosition_.reset();
++		if (position && std::isfinite(*position)) {
++			const float fraction = std::clamp(*position, 0.0f, maxLensDioptres_)
++					       / maxLensDioptres_;
++			const int code = low + std::lround(fraction * (high - low));
++			if (code != manualTarget_) {
++				if (lens->setFocusPosition(code) == 0)
++					manualTarget_ = code;
++				else
++					LOG(SimplePipeline, Warning) << "Failed to set manual lens position";
++			}
++		}
++	} else if (afMode_ == controls::AfModeContinuous) {
+ 		if (pause == controls::AfPauseImmediate) {
+ 			if (afPauseState_ != controls::AfPauseStatePaused)
+ 				afPausedAt_ = timestamp;

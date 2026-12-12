@@ -1,0 +1,64 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Expose verified stock files under the Linux firmware names.
+set -eu
+
+run_directory=${1:?Missing target /run directory}
+root="$run_directory/xperia5-firmware"
+firmware="$root/linux"
+map=/etc/xperia5-stock-firmware
+mountpoint -q "$run_directory" || exit 1
+
+mount_stock() {
+    for entry in /sys/class/block/*; do
+        [ -f "$entry/partition" ] || continue
+        case "$(readlink -f "$entry")" in
+            */1d84000.ufshc/*) ;;
+            *) continue ;;
+        esac
+        grep -Fxq "PARTNAME=$1" "$entry/uevent" || continue
+        node="/dev/${entry##*/}"
+        [ -b "$node" ] || continue
+        mkdir -p "$2"
+        mount -t "$3" -o "ro,nosuid,nodev,noexec${4:+,$4}" "$node" "$2"
+        return
+    done
+    return 1
+}
+
+link_family() {
+    entries=$(awk -v family="$family" '$1 == family { print $2, $3, $4 }' "$map")
+    [ -n "$entries" ] || return 1
+    checksums=$(printf '%s\n' "$entries" | awk '{ print $1, $2 }')
+    name=$volume
+    [ "$volume" != vendor ] || name=vendor-b
+    partition="$root/$name"
+    if ! mountpoint -q "$partition"; then
+        mount_stock "${volume}_b" "$partition" "$fstype" "$options" || return 1
+    fi
+    if ! (cd "$partition/$directory" && printf '%s\n' "$checksums" | sha256sum -cs -); then
+        printf '<4>[x5] UFS %s firmware did not match on %s_b\n' "$family" "$volume" >/dev/kmsg
+        return 1
+    fi
+    printf '%s\n' "$entries" | while read -r checksum filename target; do
+        case "$target" in
+            */*) mkdir -p "$firmware/${target%/*}" ;;
+            *) mkdir -p "$firmware" ;;
+        esac
+        ln -s "/run/xperia5-firmware/$name/$directory/$filename" "$firmware/$target"
+    done
+    printf '<5>[x5] UFS %s firmware mapped from %s_b\n' "$family" "$volume" >/dev/kmsg
+}
+
+# Linux uses stock firmware from slot B.
+for family in adsp slpi venus bluetooth gpu zap ipa egista; do
+    case "$family" in
+        bluetooth) volume=bluetooth; directory=image; fstype=vfat; options= ;;
+        gpu|zap|ipa|egista) volume=vendor; directory=firmware; fstype=ext4; options=noload ;;
+        *) volume=modem; directory=image; fstype=vfat; options= ;;
+    esac
+    link_family || :
+done
+
+[ -d "$firmware" ] || exit 1
+printf '%s' /run/xperia5-firmware/linux >/sys/module/firmware_class/parameters/path
