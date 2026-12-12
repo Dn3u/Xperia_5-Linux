@@ -12,6 +12,17 @@ A native AArch64 Linux port for the first-generation Sony Xperia 5 (Bahamut, Sna
 - [Complete Linux 6.18.64 kernel source](https://github.com/Dn3u/Xperia_5-Kernel_6.18.64)
 - [Consolidated kernel patch](patches/README.md)
 
+## Repository layout
+
+| Directory | Purpose |
+| --- | --- |
+| [`docs/`](docs) | Setup and build guides, firmware preparation, and hardware test status. |
+| [`patches/`](patches) | Patches for upstream source trees, including the consolidated Linux 6.18.64 patch and the [FFmpeg 9.1 patches](patches/ffmpeg-9.1). Apply the two FFmpeg patches in order for V4L2 P010 output and HDR10 static metadata propagation. |
+| [`packages/arch/`](packages/arch) | Arch Linux ARM packaging sources, including `PKGBUILD` recipes, configuration, scripts, and package-specific patches. Build a package with `makepkg` and install it with `pacman -U`. |
+| [`device/`](device) | Xperia 5 userspace configuration and integration sources for audio, Bluetooth, the modem, and GNSS. |
+| [`initramfs/`](initramfs) | Source for early boot, root filesystem discovery, offline charging, and the rescue console. |
+| [`tools/`](tools) | Tools for building and inspecting boot images and for preparing and verifying modem runtime files. |
+
 ## Hardware status
 
 ✓ Confirmed on hardware, △ working with limitations. Status reflects recent checks and device-owner testing.

@@ -12,6 +12,17 @@
 - [完整 Linux 6.18.64 内核源码](https://github.com/Dn3u/Xperia_5-Kernel_6.18.64)
 - [合并后的内核补丁](patches/README.md)
 
+## 仓库结构
+
+| 目录 | 用途 |
+| --- | --- |
+| [`docs/`](docs) | 安装与构建说明、固件准备方法和各项硬件的测试状态。 |
+| [`patches/`](patches) | 应用到上游源码的补丁，包括 Linux 6.18.64 的合并补丁和 [FFmpeg 9.1 补丁](patches/ffmpeg-9.1)。FFmpeg 的两份补丁按编号依次应用，分别处理 V4L2 的 P010 输出与 HDR10 静态元数据传递。 |
+| [`packages/arch/`](packages/arch) | Arch Linux ARM 打包源码，包括 `PKGBUILD`、配置、脚本以及随包应用的补丁。用 `makepkg` 构建对应的软件包，再用 `pacman -U` 安装。 |
+| [`device/`](device) | Xperia 5 的用户态设备配置和集成源码，涵盖音频、蓝牙、基带、定位等。 |
+| [`initramfs/`](initramfs) | 早期启动、根文件系统查找、关机充电和救援控制台的源码。 |
+| [`tools/`](tools) | 构建与检查启动镜像、准备与校验基带运行文件的工具。 |
+
 ## 硬件状态
 
 ✓ 有实机成功记录，△ 可用但有已知限制。以下状态以近期复查和设备使用确认记录为准。
