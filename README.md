@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-在 Sony Xperia 5 第一代（Bahamut，Snapdragon 855／SM8150）上运行原生 ARM64 Linux。实机主要使用日版 SOV41、Arch Linux ARM 和 KDE Plasma。硬件通过 Linux 标准接口及设备配置接入桌面。
+初代索尼Xperia5移植主线Linux内核。设备代号为 Bahamut，采用 Snapdragon 855／SM8150，运行原生 ARM64 Linux。实机主要使用日版 SOV41、Arch Linux ARM 和 KDE Plasma。硬件通过 Linux 标准接口及设备配置接入桌面。
 
 - [入门与内核构建](docs/getting-started.md)
 - [用户态软件包与固件来源](docs/firmware-and-packages.md)
