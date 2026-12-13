@@ -2,13 +2,16 @@
 
 ## 厂商二进制来自哪里
 
-本项目使用的厂商二进制以 **Xperia 5（Bahamut）的非官方 LineageOS 20** 为来源。获取入口见 [XDA 的 Xperia 1 / 5 LineageOS 发布帖](https://xdaforums.com/t/rom-unofficial-lineageos-20-21-22-for-xperia-1-5.4630585/)。该帖也包含 Xperia 1 和其他 LineageOS 版本，请选择 Xperia 5 的 LineageOS 20。使用[入门指南](getting-started.md)前，先确认本机分区布局和文件来源。仓库提供适配源码与校验信息，厂商二进制由使用者在本地自己准备。
+本项目使用的厂商文件以 **Xperia 5（Bahamut）的非官方 LineageOS 20** 为来源。该发布帖也包含 Xperia 1 和其他 LineageOS 版本，请选择 Xperia 5 的 LineageOS 20。使用入门指南前，先确认本机分区布局和文件来源。 [LineageOS 发布帖](https://xdaforums.com/t/rom-unofficial-lineageos-20-21-22-for-xperia-1-5.4630585/) · [入门指南](getting-started.md)
 
-GitHub 打包源码中的 radio 配置默认通过 systemd 的 `.mount` 单元，只读挂载 `modem_b`、`bluetooth_b` 和 `vendor_b`。使用 `prepare-support.sh --radio-overlay` 生成 radio 包时，构建脚本会把这些挂载单元加入 `multi-user.target`。使用 #799 的任一 boot 时，这些分区都由上述打包配置中的 systemd 单元挂载。
+GitHub 打包源码中的 radio 配置默认通过 systemd 的 `.mount` 单元，只读挂载 `modem_b`、`bluetooth_b` 和 `vendor_b`，运行时直接读取其中的固件。使用 `prepare-support.sh --radio-overlay` 生成 radio 包时，构建脚本会把这些挂载单元加入 `multi-user.target`。 [systemd 挂载单元](../device/radio/usr/lib/systemd/system)
+
+## 需要自行提取的文件
+
+启用下列功能时，按对应包的要求从匹配的系统包或本机分区提取指定文件。
 
 | 本地输入 | 用途 | 位置与准备方法 |
 | --- | --- | --- |
-| `modem_b`、`bluetooth_b`、`vendor_b` 中匹配的厂商文件 | 基带、蓝牙、DSP、VPU、GPU 签名载荷和指纹 TEE | GitHub 打包源码默认从这些只读挂载读取固件。[systemd 挂载单元](../device/radio/usr/lib/systemd/system)列出了挂载点和文件系统类型。 |
 | 本地 libcammw.so | 相机模式表 | 从对应 vendor 取出，由 [xperia5-camera-firmware](../packages/arch/xperia5-camera-firmware) 在本地生成。可用 XPERIA5_CAMERA_VENDOR_LIBRARY 指向取出的文件。 |
 | Android Camera2 元数据导出 | 相机颜色参考 | 由 [xperia5-camera-color](../packages/arch/xperia5-camera-color) 本地处理，使用 XPERIA5_ANDROID_CAMERA_METADATA 指定输入。 |
 | Android 动态链接器和运行库 | 可选 radio 兼容运行时 | [暂存脚本](../tools/stage-sony-radio-runtime.sh)接受已提取的 Android AArch64 运行时目录。文件清单以脚本为准。 |
