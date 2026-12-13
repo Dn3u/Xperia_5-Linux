@@ -31,7 +31,7 @@ case "${1:-}" in
         done
         [[ -s "$state/modem_fsg" ]]
         find . -xdev -depth -mindepth 1 -delete
-        cp -a -- "$assets/payload/." .
+        cp -a -- "$assets"/payload/* .
         if ! "$assets/stage-stock-firmware.sh" "$runtime/fw" "$runtime/SHA256SUMS"; then
             printf 'Packaged modem or WLAN firmware unavailable\n' >&2
             exit 1
