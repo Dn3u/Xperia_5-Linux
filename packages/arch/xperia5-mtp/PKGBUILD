@@ -1,0 +1,47 @@
+pkgname=xperia5-mtp
+pkgver=1.8.1
+pkgrel=9
+pkgdesc='USB MTP file transfer with folder selection for Xperia 5'
+arch=(aarch64)
+url=https://github.com/viveris/uMTP-Responder
+license=(GPL-2.0-only GPL-3.0-or-later)
+depends=(glibc bash bubblewrap coreutils gcc-libs polkit qt6-base systemd util-linux xdg-user-dirs)
+makedepends=(pkgconf)
+source=("umtprd-${pkgver}.tar.gz::${url}/archive/refs/tags/umtprd-${pkgver}.tar.gz"
+        umtprd.conf xperia5-mtp-gadget xperia5-mtp.service
+        xperia5-mtp.desktop xperia5-mtp.cpp 49-xperia5-mtp.rules
+        superspeed-bulk-burst.patch)
+
+prepare() {
+    # Use the kernel default so the unprivileged responder can create its queue.
+    sed -i 's/^  20, \/\/ max number of messages on the queue$/  10, \/\/ max number of messages on the queue/' \
+        "uMTP-Responder-umtprd-${pkgver}/src/msgqueue.c"
+    patch -d "uMTP-Responder-umtprd-${pkgver}" -p1 < superspeed-bulk-burst.patch
+}
+
+build() {
+    make -C "uMTP-Responder-umtprd-${pkgver}" CPPFLAGS="$CPPFLAGS -DCONFIG_USB_SS_SUPPORT=1"
+    ${CXX:-c++} $CPPFLAGS $CXXFLAGS $(pkg-config --cflags Qt6Widgets) \
+        -std=c++17 xperia5-mtp.cpp -o xperia5-mtp $LDFLAGS $(pkg-config --libs Qt6Widgets)
+}
+
+package() {
+    install -Dm755 "uMTP-Responder-umtprd-${pkgver}/umtprd" "$pkgdir/usr/libexec/xperia5-umtprd"
+    install -Dm644 umtprd.conf "$pkgdir/usr/share/xperia5-mtp/umtprd.conf"
+    install -Dm755 xperia5-mtp-gadget "$pkgdir/usr/libexec/xperia5-mtp-gadget"
+    install -Dm755 xperia5-mtp "$pkgdir/usr/bin/xperia5-mtp"
+    install -Dm644 49-xperia5-mtp.rules "$pkgdir/usr/share/polkit-1/rules.d/49-xperia5-mtp.rules"
+    install -Dm644 xperia5-mtp.service "$pkgdir/usr/lib/systemd/system/xperia5-mtp.service"
+    install -Dm644 xperia5-mtp.desktop "$pkgdir/usr/share/applications/xperia5-mtp.desktop"
+}
+
+sha256sums=(
+    '6f57f61a1993059bcdd5f598d8c2a3888991497ef42ba3594947f00bd7746b1f'
+    '2101ccfb113c4507d815e1f9a7ab987099e208661c591a1e1d6651965984e1f1'
+    '833d18a448d43f5550362a7bb2954f30f30cb4e6517e4f85d326ba33c5206925'
+    '8a11f613bd580a5b9c9854eb02260191c2b252751b66cefc6dad54593d8b604e'
+    '3e1df3fbd6b9787b423a72f16aaea97db9c829c0e0211b1033077d72bcac00cf'
+    '37d3861d6929e1e6e2baee13c504ab68ac3dc5de7775b559a594bebc76a24120'
+    '398b8f93e87d39445acb2b481a371a080262ca03dd52620a3a401fa7f7f17bdf'
+    'c521a4a7ea9b1d65c8260d1916d5be99b747b2c2c1f7047ba1db0677c00b96c4'
+)

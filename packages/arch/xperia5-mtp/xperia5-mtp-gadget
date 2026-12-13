@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+gadget=/sys/kernel/config/usb_gadget/x5
+function=$gadget/functions/ffs.mtp
+link=$gadget/configs/c.1/ffs.mtp
+endpoint=/dev/usb-ffs/mtp
+runtime=/run/xperia5-mtp
+udc=a600000.usb
+account=xperia
+
+case "${1:-}" in
+    prepare)
+        [[ $(cat "$gadget/UDC") == "$udc" && ! -L $link ]]
+        home=$(getent passwd "$account" | cut -d: -f6)
+        [[ -n $home ]]
+        preference=$home/.config/xperia5/mtp-share
+        if runuser -u "$account" -- test -f "$preference"; then
+            share=$(runuser -u "$account" -- cat -- "$preference")
+        else
+            share=$(runuser -u "$account" -- xdg-user-dir DOWNLOAD)
+            if [[ $share == "$home" ]]; then
+                share=$home/Downloads
+            fi
+            runuser -u "$account" -- mkdir -p -- "$share"
+        fi
+        [[ $share == /* && $share != *$'\n'* ]]
+        share=$(runuser -u "$account" -- realpath -e -- "$share")
+        [[ $share != / ]]
+        runuser -u "$account" -- test -d "$share" -a -r "$share" -a -w "$share" -a -x "$share"
+        install -d -m 0755 "$runtime" "$endpoint"
+        printf '%s\n' "$share" > "$runtime/share-path"
+        mkdir -p "$function"
+        mount -t functionfs -o "uid=$(id -u "$account"),gid=$(id -g "$account"),fmode=0600,rmode=0750" mtp "$endpoint"
+        ;;
+    run)
+        read -r share < "$runtime/share-path"
+        exec bwrap --unshare-all --die-with-parent \
+            --ro-bind /usr/lib/ld-linux-aarch64.so.1 /lib/ld-linux-aarch64.so.1 \
+            --ro-bind /usr/lib/libc.so.6 /lib/libc.so.6 \
+            --ro-bind /usr/libexec/xperia5-umtprd /umtprd \
+            --ro-bind /usr/share/xperia5-mtp/umtprd.conf /umtprd.conf \
+            --dev /dev --bind "$endpoint" "$endpoint" --tmpfs /tmp \
+            --bind "$share" /share --chdir /share \
+            /lib/ld-linux-aarch64.so.1 --library-path /lib /umtprd -conf /umtprd.conf
+        ;;
+    attach)
+        for ((attempt = 0; attempt < 50; attempt++)); do
+            [[ -e $endpoint/ep3 ]] && break
+            sleep 0.1
+        done
+        [[ -e $endpoint/ep3 && $(cat "$gadget/UDC") == "$udc" ]]
+        printf '\n' > "$gadget/UDC"
+        if ln -s "$function" "$link" && printf '%s\n' "$udc" > "$gadget/UDC"; then
+            exit 0
+        fi
+        [[ ! -L $link ]] || unlink "$link"
+        printf '%s\n' "$udc" > "$gadget/UDC"
+        exit 1
+        ;;
+    detach)
+        if [[ -L $link ]]; then
+            if [[ -n $(cat "$gadget/UDC") ]]; then
+                printf '\n' > "$gadget/UDC"
+            fi
+            unlink "$link"
+            printf '%s\n' "$udc" > "$gadget/UDC"
+        fi
+        if mountpoint -q "$endpoint"; then
+            umount "$endpoint"
+        fi
+        [[ ! -d $function ]] || rmdir "$function"
+        [[ ! -f $runtime/share-path ]] || unlink "$runtime/share-path"
+        [[ ! -d $runtime ]] || rmdir "$runtime"
+        case $(systemctl is-system-running || true) in
+            running|degraded)
+                if systemctl is-enabled --quiet xperia5-adbd.service; then
+                    systemctl --no-block start xperia5-adbd.service
+                fi
+                ;;
+        esac
+        ;;
+    *)
+        exit 2
+        ;;
+esac

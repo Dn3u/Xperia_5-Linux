@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=USB File Transfer
+Name[zh_CN]=USB 文件传输
+Keywords=MTP;USB;Downloads;文件传输;下载;
+Comment=Choose a folder to share with a USB computer
+Comment[zh_CN]=选择通过 USB 共享给电脑的文件夹
+Icon=folder-download
+Exec=xperia5-mtp
+Terminal=false
+Categories=Utility;
+Actions=Start;Stop;
+
+[Desktop Action Start]
+Name=Enable USB File Transfer
+Name[zh_CN]=开启 USB 文件传输
+Exec=systemctl start xperia5-mtp.service
+
+[Desktop Action Stop]
+Name=Stop USB File Transfer
+Name[zh_CN]=停止 USB 文件传输
+Exec=systemctl stop xperia5-mtp.service

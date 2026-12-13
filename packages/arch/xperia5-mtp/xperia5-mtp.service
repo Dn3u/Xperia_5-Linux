@@ -1,0 +1,16 @@
+[Unit]
+Description=Xperia 5 USB file transfer (MTP)
+After=xperia5-adbd.service xperia5-usb-startup-recover.service
+Conflicts=xperia5-adbd.service
+ConditionPathExists=/sys/kernel/config/usb_gadget/x5/UDC
+
+[Service]
+Type=exec
+User=xperia
+ExecStartPre=+/usr/libexec/xperia5-mtp-gadget prepare
+ExecStart=/usr/libexec/xperia5-mtp-gadget run
+ExecStartPost=+/usr/libexec/xperia5-mtp-gadget attach
+ExecStartPost=-+/usr/libexec/xperia5-usb-startup-recover
+ExecStopPost=+/usr/libexec/xperia5-mtp-gadget detach
+TimeoutStartSec=12s
+TimeoutStopSec=8s

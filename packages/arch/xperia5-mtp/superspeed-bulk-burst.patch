@@ -1,0 +1,7 @@
+--- a/src/usb_gadget.c
++++ b/src/usb_gadget.c
+@@ -251,2 +251,4 @@
+ 		ss_descriptor->ep_desc_comp.bDescriptorType = USB_DT_SS_ENDPOINT_COMP;
++		if (flags & EP_BULK_MODE)
++			ss_descriptor->ep_desc_comp.bMaxBurst = 7;
+ 	}
