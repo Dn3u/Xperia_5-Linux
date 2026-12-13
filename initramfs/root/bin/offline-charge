@@ -13,6 +13,20 @@ find_power_key() {
     return 1
 }
 
+recovery_key_held() {
+    local event power_key
+    case "$(power_on_source)" in
+        power-key|firmware-power-key|charger|firmware-charger) ;;
+        *) return 1 ;;
+    esac
+    power_key=$(find_power_key) || return 1
+    for event in /sys/class/input/event*; do
+        [ "$(cat "$event/device/name" 2>/dev/null)" = gpio-keys ] || continue
+        /bin/wait-power-key "/dev/input/${event##*/}" recovery "$power_key" && return 0
+    done
+    return 1
+}
+
 rescue_power_key() {
     key=$(find_power_key) || { say "Power key unavailable in rescue"; return; }
     if /bin/wait-power-key "$key" short; then

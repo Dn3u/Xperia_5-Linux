@@ -1,0 +1,12 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -e
+
+board=/rescue/buffyboard
+export LD_LIBRARY_PATH="$board/lib"
+
+"$board/bin/udevd" --daemon --resolve-names=never
+"$board/bin/udevadm" trigger --action=add --subsystem-match=input
+"$board/bin/udevadm" settle --timeout=5
+setfont -C /dev/tty1 "$board/ter-132n.psf.gz" || true
+exec "$board/bin/buffyboard" --rotate "$(cat /sys/class/graphics/fbcon/rotate 2>/dev/null || printf '0\n')"

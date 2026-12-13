@@ -12,7 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { HOLD_MS = 2000 };
+enum { HOLD_MS = 2000, RECOVERY_HOLD_MS = 250, RECOVERY_SAMPLE_MS = 25 };
 enum key_mode { INITIAL_HOLD, WAIT_FOR_HOLD, WAIT_FOR_SHORT_PRESS };
 
 static int64_t now_ms(void)
@@ -24,13 +24,49 @@ static int64_t now_ms(void)
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-static int power_key_state(int fd)
+static int key_state(int fd, unsigned int code)
 {
     unsigned char keys[(KEY_MAX + 8) / 8] = { 0 };
 
     if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0)
         return -1;
-    return !!(keys[KEY_POWER / 8] & (1 << (KEY_POWER % 8)));
+    return !!(keys[code / 8] & (1 << (code % 8)));
+}
+
+static int recovery_chord(const char *volume_path, const char *power_path)
+{
+    const struct timespec delay = { .tv_nsec = RECOVERY_SAMPLE_MS * 1000000L };
+    int volume = open(volume_path, O_RDONLY | O_CLOEXEC);
+    int power = open(power_path, O_RDONLY | O_CLOEXEC);
+    int result = 2;
+
+    if (volume < 0 || power < 0)
+        goto close_devices;
+
+    for (int elapsed = 0; ; elapsed += RECOVERY_SAMPLE_MS) {
+        int volume_down = key_state(volume, KEY_VOLUMEDOWN);
+        int power_down = key_state(power, KEY_POWER);
+
+        if (volume_down < 0 || power_down < 0)
+            break;
+        if (!volume_down || !power_down) {
+            result = 1;
+            break;
+        }
+        if (elapsed >= RECOVERY_HOLD_MS) {
+            result = 0;
+            break;
+        }
+        if (nanosleep(&delay, NULL) < 0)
+            break;
+    }
+
+close_devices:
+    if (power >= 0)
+        close(power);
+    if (volume >= 0)
+        close(volume);
+    return result;
 }
 
 static void report_key_activity(const char *state)
@@ -45,7 +81,7 @@ static int wait_for_key(int fd, enum key_mode mode)
     bool short_press = mode == WAIT_FOR_SHORT_PRESS;
     bool initially_down = mode == INITIAL_HOLD;
     bool report_activity = mode == WAIT_FOR_HOLD;
-    int down = power_key_state(fd);
+    int down = key_state(fd, KEY_POWER);
     int64_t now = now_ms();
     int64_t pressed = down == 1 && !short_press ? now : -1;
     bool dropped = false;
@@ -84,7 +120,7 @@ static int wait_for_key(int fd, enum key_mode mode)
                 if (report_activity)
                     report_key_activity("release");
             } else if (dropped && event.type == EV_SYN && event.code == SYN_REPORT) {
-                down = power_key_state(fd);
+                down = key_state(fd, KEY_POWER);
                 if (down < 0)
                     return 2;
                 pressed = down && !short_press ? now_ms() : -1;
@@ -119,7 +155,7 @@ static int wait_for_key(int fd, enum key_mode mode)
         if (now < 0)
             return 2;
         if (!short_press && pressed >= 0 && now - pressed >= HOLD_MS) {
-            down = power_key_state(fd);
+            down = key_state(fd, KEY_POWER);
             if (down < 0)
                 return 2;
             if (down) {
@@ -140,8 +176,11 @@ int main(int argc, char **argv)
     enum key_mode mode;
     int fd, result;
 
+    if (argc == 4 && !strcmp(argv[2], "recovery"))
+        return recovery_chord(argv[1], argv[3]);
     if (argc != 3) {
-        fprintf(stderr, "Usage: %s /dev/input/eventN initial|wait|short\n", argv[0]);
+        fprintf(stderr, "Usage: %s /dev/input/eventN initial|wait|short\n"
+                        "       %s /dev/volume-event recovery /dev/power-event\n", argv[0], argv[0]);
         return 2;
     }
     if (!strcmp(argv[2], "initial"))

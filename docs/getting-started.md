@@ -26,7 +26,16 @@ python3 tools/replace-linux-kernel.py \
   --output /path/to/xperia5-board.dtb
 ```
 
-`adb-local-firmware` 对应 #799 的 ADB 配置，构建另需 `patch`。省略最后一个参数或传入 `acm` 会构建正常启动时提供 USB ACM 串口的配置。两个启动版本均从所选 Linux 根文件系统读取本地打包的固件。原来按 ADB 配置的 Arch 若需要串口登录，请停用 `xperia5-adbd.service`，解除 `serial-getty@ttyGS0.service` 的屏蔽并启用它。 [固件准备说明](firmware-and-packages.md)
+`adb-local-firmware` 对应 #799 的 ADB 配置，构建另需 `patch`。省略第三个参数或传入 `acm` 会构建正常启动时提供 USB ACM 串口的配置。两个启动版本均从所选 Linux 根文件系统读取本地打包的固件。原来按 ADB 配置的 Arch 若需要串口登录，请停用 `xperia5-adbd.service`，解除 `serial-getty@ttyGS0.service` 的屏蔽并启用它。 [固件准备说明](firmware-and-packages.md)
+
+要启用救援触屏键盘，在临时的 AArch64 Alpine 根目录中配置对应的 postmarketOS、Alpine 软件源和签名密钥，然后安装 `buffyboard`、`eudev` 和 `font-terminus`。实测使用了 Buffyboard 3.6.0。把这个根目录传给构建脚本的第五个参数，脚本会收集 Buffyboard、输入设备识别所需的 udev 组件、musl 依赖和 16×32 的控制台字体。以上组件均从本地准备的软件包根目录读取。 [Buffyboard 软件包](https://pkgs.postmarketos.org/package/main/postmarketos/aarch64/buffyboard)
+
+```sh
+./initramfs/build.sh /path/to/static-aarch64-busybox \
+  /path/to/xperia5-initramfs.cpio adb-local-firmware "" /path/to/alpine-aarch64-root
+```
+
+救援工具目录可作为第四个参数传入。该目录包含 `rescue/bin/`、`usr/lib/`（包括工具所用的 AArch64 glibc 加载器和共享库）及 `etc/mke2fs.conf`。这些工具应从同一套 AArch64 发行版软件包准备，并在本地构建时加入 initramfs。
 
 在内核仓库使用新的 `out` 目录执行以下命令。内核会把该 DTB 嵌入 Image，保留已验收的 UFS 主控、PHY 和供电配置。直接用内核源码树生成的 Bahamut DTB 会沿用禁用的 UFS 节点。设置空的 LOCALVERSION 可避免在无标签的 Git 工作树中附加加号，保持模块版本为 6.18.64-Xperia5。
 

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
-busybox=$(realpath -e -- "${1:?Usage: build.sh <static AArch64 BusyBox> <output.cpio> [acm|adb-local-firmware]}")
+busybox=$(realpath -e -- "${1:?Usage: build.sh <static AArch64 BusyBox> <output.cpio> [acm|adb-local-firmware] [rescue-tools-root] [buffyboard-root]}")
 output=$(realpath -m -- "${2:?Specify the output archive}")
 profile=${3:-acm}
 compiler=${CC:-aarch64-linux-gnu-gcc}
@@ -25,6 +25,17 @@ esac
 install -m 0755 "$busybox" "$scratch/bin/busybox"
 ln -s busybox "$scratch/bin/sh"
 mkdir -p "$scratch"/{dev,newroot,proc,run,sys,lib/firmware/qcom/sm8150}
+if [[ -n ${4:-} ]]; then
+    rescue_root=$(realpath -e -- "$4")
+    mkdir -p "$scratch"/{rescue,usr/lib,etc}
+    cp -a "$rescue_root/rescue/bin" "$scratch/rescue/"
+    cp -a "$rescue_root/usr/lib/." "$scratch/usr/lib/"
+    install -m 0644 "$rescue_root/etc/mke2fs.conf" "$scratch/etc/mke2fs.conf"
+    ln -s ../usr/lib/ld-linux-aarch64.so.1 "$scratch/lib/ld-linux-aarch64.so.1"
+fi
+if [[ -n ${5:-} ]]; then
+    "$here/stage-buffyboard.sh" "$5" "$scratch"
+fi
 chmod 0755 "$scratch/init" "$scratch/bin/"*
 "$compiler" -O2 -static "$here/offline-charge-ui.c" -o "$scratch/bin/offline-charge-ui"
 "$compiler" -O2 -static "$here/wait-power-key.c" -o "$scratch/bin/wait-power-key"

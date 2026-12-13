@@ -18,7 +18,11 @@ SOV41 的主验证配置把 Arch Linux ARM 放在 UFS 的 userdata 分区，Btrf
 
 ## 救援与内核模块
 
-无法找到可启动根时，initramfs 大约 30 秒后进入 BusyBox 救援。USB ACM 可用时，电脑能访问救援控制台；若没有枚举，可用屏幕来区分救援、充电界面和早期启动故障。救援环境可正常重启、进入 fastboot 和关机。EDL 曾短暂枚举，持续可用性未验收。
+无法找到可启动根时，initramfs 大约 30 秒后进入 BusyBox 救援。也可以在关机时同时按住电源键和音量下，直到看到救援提示再松手。已实测插着电脑线也能用组合键进入救援，正常开机时单按音量下则继续进入 Arch。
+
+USB ACM 枚举后，电脑可访问救援控制台。已集成 Buffyboard 的构建也可在内屏直接输入英文命令。默认使用深色按键和 16×32 控制台字体，键盘在屏幕下方，输出在上方。实机已验证触屏执行 `echo hello`。 [键盘与救援工具的构建方法](../getting-started.md)
+
+救援环境内可短按电源键关机。控制台可用 `reboot` 正常重启、`reboot fastboot` 进入 fastboot、`reboot poweroff` 关机。完整参数见 `reboot --help`。EDL 曾短暂枚举，持续可用性未验收。
 
 #799 在 initramfs 阶段确认本次启动的槽。内置 UFS 可读写、主备 GPT 一致且只有一个活动启动槽时，会写入该槽的启动成功位。进入 BusyBox 救援也算成功。实机停在救援环境时已确认 fastboot 报告 `slot-successful:b: yes`，正常启动也已通过。
 

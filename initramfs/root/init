@@ -214,12 +214,16 @@ search_for_root() {
 rescue() {
     say "$1"
     mark_boot_success || say "Boot slot confirmation unavailable"
+    export PATH=/rescue/bin:$PATH
     mkdir -p /etc
     printf '\nXperia 5 rescue: %s\nConnect the phone to a computer for USB serial.\n' "$1" >/etc/issue
     rescue_power_key &
     rescue_serial &
     wait_for_rescue_usb
     cat /etc/issue >/dev/console
+    if [ -x /rescue/buffyboard/bin/buffyboard ]; then
+        /bin/rescue-buffyboard >/run/rescue-buffyboard.log 2>&1 &
+    fi
     while :; do
         if [ -c /dev/tty1 ]; then
             getty -L -n -l /bin/sh 115200 tty1 vt100
@@ -231,6 +235,7 @@ rescue() {
 . /bin/offline-charge
 . /bin/rescue-usb
 . /bin/boot-success
+recovery_key_held && rescue "Recovery requested with the hardware keys"
 early_power_policy
 mark_boot_success || true
 
