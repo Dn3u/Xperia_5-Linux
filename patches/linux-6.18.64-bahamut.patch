@@ -34107,10 +34107,10 @@ index 8af777f7d..4470f085e 100644
  		.compatible = "qcom,sm8250-qmp-ufs-phy",
  		.data = &sm8250_ufsphy_cfg,
 diff --git a/drivers/power/reset/qcom-pon.c b/drivers/power/reset/qcom-pon.c
-index 7e108982a..bcdbe4f9a 100644
+index 7e108982a..a67de12fb 100644
 --- a/drivers/power/reset/qcom-pon.c
 +++ b/drivers/power/reset/qcom-pon.c
-@@ -12,6 +12,15 @@
+@@ -12,6 +12,16 @@
  #include <linux/reboot-mode.h>
  #include <linux/regmap.h>
  
@@ -34118,6 +34118,7 @@ index 7e108982a..bcdbe4f9a 100644
 +#define PON_SUBTYPE_GEN2_PRIMARY	0x04
 +#define PON_GEN2_PON_REASON		0xc0
 +#define PON_GEN2_WARM_REASON		0xc2
++#define PON_REASON_HARD_RESET		BIT(0)
 +#define PON_REASON_DC_CHG		BIT(3)
 +#define PON_REASON_USB_CHG		BIT(4)
 +#define PON_REASON_CBLPWR		BIT(6)
@@ -34126,7 +34127,7 @@ index 7e108982a..bcdbe4f9a 100644
  #define PON_SOFT_RB_SPARE		0x8f
  
  #define GEN1_REASON_SHIFT		2
-@@ -24,6 +33,7 @@ struct qcom_pon {
+@@ -24,6 +34,7 @@ struct qcom_pon {
  	struct regmap *regmap;
  	u32 baseaddr;
  	struct reboot_mode_driver reboot_mode;
@@ -34134,7 +34135,7 @@ index 7e108982a..bcdbe4f9a 100644
  	long reason_shift;
  };
  
-@@ -44,10 +54,52 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
+@@ -44,10 +55,53 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
  	return ret;
  }
  
@@ -34168,7 +34169,8 @@ index 7e108982a..bcdbe4f9a 100644
 +	if (ret)
 +		return ret;
 +
-+	if (warm)
++	/* A hardware reset can clear the warm reason and set PON reason 0. */
++	if (warm || (reason & PON_REASON_HARD_RESET))
 +		return sysfs_emit(buf, "restart\n");
 +	if (reason & PON_REASON_KPDPWR)
 +		return sysfs_emit(buf, "power-key\n");
@@ -34187,7 +34189,7 @@ index 7e108982a..bcdbe4f9a 100644
  	int error;
  
  	pon = devm_kzalloc(&pdev->dev, sizeof(*pon), GFP_KERNEL);
-@@ -82,9 +134,29 @@ static int qcom_pon_probe(struct platform_device *pdev)
+@@ -82,9 +136,29 @@ static int qcom_pon_probe(struct platform_device *pdev)
  
  	platform_set_drvdata(pdev, pon);
  
@@ -34217,7 +34219,7 @@ index 7e108982a..bcdbe4f9a 100644
  static const struct of_device_id qcom_pon_id_table[] = {
  	{ .compatible = "qcom,pm8916-pon", .data = (void *)GEN1_REASON_SHIFT },
  	{ .compatible = "qcom,pm8941-pon", .data = (void *)NO_REASON_SHIFT },
-@@ -97,6 +169,7 @@ MODULE_DEVICE_TABLE(of, qcom_pon_id_table);
+@@ -97,6 +171,7 @@ MODULE_DEVICE_TABLE(of, qcom_pon_id_table);
  
  static struct platform_driver qcom_pon_driver = {
  	.probe = qcom_pon_probe,
