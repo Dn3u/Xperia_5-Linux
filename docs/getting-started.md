@@ -26,7 +26,7 @@ python3 tools/replace-linux-kernel.py \
   --output /path/to/xperia5-board.dtb
 ```
 
-`adb-local-firmware` 对应 #799 的 ADB 配置，构建另需 `patch`。省略最后一个参数或传入 `acm` 会构建正常启动时提供 USB ACM 串口的配置。两种配置都从主系统安装的本地固件包加载固件。原来按 ADB 配置的 Arch 若需要串口登录，请停用 `xperia5-adbd.service`，解除 `serial-getty@ttyGS0.service` 的屏蔽并启用它。
+`adb-local-firmware` 对应 #799 的 ADB 配置，构建另需 `patch`。省略最后一个参数或传入 `acm` 会构建正常启动时提供 USB ACM 串口的配置。使用 GitHub 打包源码生成的 radio 包时，固件分区由发行版的 systemd 只读挂载。原来按 ADB 配置的 Arch 若需要串口登录，请停用 `xperia5-adbd.service`，解除 `serial-getty@ttyGS0.service` 的屏蔽并启用它。 [固件准备说明](firmware-and-packages.md)
 
 在内核仓库使用新的 `out` 目录执行以下命令。内核会把该 DTB 嵌入 Image，保留已验收的 UFS 主控、PHY 和供电配置。直接用内核源码树生成的 Bahamut DTB 会沿用禁用的 UFS 节点。设置空的 LOCALVERSION 可避免在无标签的 Git 工作树中附加加号，保持模块版本为 6.18.64-Xperia5。
 
