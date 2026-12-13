@@ -17,8 +17,18 @@ done
 controller_ready() {
     for hci in "$device"/bluetooth/hci*; do
         [ -d "$hci" ] || continue
-        timeout 2 btmgmt --index "${hci##*/}" info |
-            grep -q "^${hci##*/}:.*Primary controller" && return 0
+        # The ROM also registers a primary controller, with Bluetooth 4.2.
+        # Packaged firmware provides Bluetooth 5.x and extended scan commands.
+        if LC_ALL=C timeout 2 btmgmt --index "${hci##*/}" info |
+            awk -v index_name="${hci##*/}:" '
+                $1 == index_name { primary = ($2 == "Primary" && $3 == "controller") }
+                primary && $1 == "addr" && $3 == "version" && $4 ~ /^[0-9]+$/ {
+                    ready = ($4 >= 9)
+                }
+                END { exit !ready }
+            '; then
+            return 0
+        fi
     done
     return 1
 }
@@ -29,6 +39,7 @@ for device in /sys/bus/serial/devices/*; do
 
     controller_ready && exit 0
     name=${device##*/}
+    printf '%s\n' 'Reprobing Xperia 5 Bluetooth to initialize the packaged controller firmware'
     if [ -L "$driver/$name" ]; then
         printf '%s\n' "$name" >"$driver/unbind"
     fi
@@ -38,7 +49,7 @@ for device in /sys/bus/serial/devices/*; do
         controller_ready && exit 0
         sleep 1
     done
-    printf '%s\n' 'Bluetooth controller did not finish initializing' >&2
+    printf '%s\n' 'Bluetooth controller did not reach its patched HCI version' >&2
     exit 1
 done
 printf '%s\n' 'Xperia 5 Bluetooth serial device unavailable' >&2
