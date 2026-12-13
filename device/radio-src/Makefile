@@ -27,4 +27,4 @@ $(OUT)/tqftpserv-all: $(TFTP_SRC) $(wildcard tqftpserv/*.h) | $(OUT)
 
 RMTFS_SRC := $(addprefix rmtfs/,rmtfs-readback.c qmi_rmtfs.c rproc.c sharedmem.c storage.c util.c)
 $(OUT)/rmtfs-readback: $(RMTFS_SRC) $(wildcard rmtfs/*.h) | $(OUT)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o "$@" $(RMTFS_SRC) -lqrtr -ludev -pthread
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o "$@" $(RMTFS_SRC) -lqrtr -pthread

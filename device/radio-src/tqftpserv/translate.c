@@ -30,7 +30,7 @@
 
 #ifndef ANDROID
 #define FIRMWARE_BASE	"/lib/firmware/"
-#define TQFTPSERV_RW_DIR	"/var/lib/tqftpserv"
+#define TQFTPSERV_RW_DIR	"/run/x5-tqftpserv"
 #else
 #define FIRMWARE_BASE	"/vendor/firmware/"
 #define TQFTPSERV_RW_DIR	"/data/vendor/tmp/tqftpserv"
@@ -41,15 +41,15 @@ static int open_maybe_compressed(const char *path);
 static void read_fw_path_from_sysfs(char *outbuffer, size_t bufsize)
 {
 	size_t pathsize;
+	outbuffer[0] = '\0';
 	FILE *f = fopen("/sys/module/firmware_class/parameters/path", "rt");
 	if (!f)
 		return;
-	pathsize = fread(outbuffer, sizeof(char), bufsize, f);
+	pathsize = fread(outbuffer, sizeof(char), bufsize - 1, f);
 	fclose(f);
-	if (pathsize == 0)
-		return;
-	/* truncate newline */
-	outbuffer[pathsize - 1] = '\0';
+	if (pathsize && outbuffer[pathsize - 1] == '\n')
+		pathsize--;
+	outbuffer[pathsize] = '\0';
 }
 
 /**
@@ -109,14 +109,19 @@ static int translate_readonly(const char *file)
 		if (firmware_fd < 0)
 			continue;
 
-		n = read(firmware_fd, firmware_value, sizeof(firmware_value));
+		n = read(firmware_fd, firmware_value, sizeof(firmware_value) - 1);
 		close(firmware_fd);
 		if (n < 0) {
 			continue;
 		}
+		if (n && firmware_value[n - 1] == '\n')
+			n--;
 		firmware_value[n] = '\0';
 
+		free(firmware_value_copy);
 		firmware_value_copy = strdup(firmware_value);
+		if (!firmware_value_copy)
+			break;
 		firmware_path = dirname(firmware_value_copy);
 
 		/* first try path from sysfs */

@@ -10,8 +10,8 @@
 
 #define HEAP_SIZE 0x500000U
 #define HEAP_ALIGNMENT 0x200000U
-#define HEAP_WINDOW_START UINT64_C(0xa8800000)
-#define HEAP_WINDOW_END UINT64_C(0xbc800000)
+#define HEAP_WINDOW_START UINT64_C(0xefc00000)
+#define HEAP_WINDOW_END UINT64_C(0xf0100000)
 #define MEMSHARE_SERVICE 0x34
 #define MEMSHARE_ALLOC 0x22
 #define MEMSHARE_QUERY 0x24
@@ -63,25 +63,11 @@ static int initialize_heap(uint64_t *address)
         return -1;
     }
 
-    int fd = open("/dev/qcom_rmtfs_mem2", O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        perror("/dev/qcom_rmtfs_mem2");
+    if (access("/dev/qcom_rmtfs_mem2", F_OK) == 0 || errno != ENOENT) {
+        fprintf(stderr, "Refusing a memshare region with a CPU device node\n");
         return -1;
     }
-
-    static const uint8_t zeroes[4096];
-    for (off_t offset = 0; offset < HEAP_SIZE; offset += sizeof(zeroes)) {
-        if (pwrite(fd, zeroes, sizeof(zeroes), offset) != sizeof(zeroes)) {
-            perror("Initialise memshare region");
-            close(fd);
-            return -1;
-        }
-    }
-
-    uint8_t last;
-    int result = pread(fd, &last, 1, HEAP_SIZE - 1) == 1 && last == 0 ? 0 : -1;
-    close(fd);
-    return result;
+    return 0;
 }
 
 static int read_fields(const uint8_t *message, size_t length, uint32_t *fields, uint32_t *present)

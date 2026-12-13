@@ -29,7 +29,7 @@ package_xperia5-modules() {
 
 package_xperia5-radio() {
     pkgdesc='Sony Xperia 5 radio integration using locally supplied firmware'
-    depends=(bash coreutils gawk systemd iproute2 iw networkmanager wireless-regdb util-linux python libqmi 'xperia5-firmware-local>=796-2' qrtr-git systemd-libs xz zstd)
+    depends=(bash coreutils gawk systemd iproute2 iw networkmanager wireless-regdb util-linux python libqmi 'xperia5-firmware-local>=796-2' qrtr-git xz zstd)
     optdepends=('modemmanager: cellular networking, calls and SMS')
     cp -a radio/. "$pkgdir/"
     install -Dm644 "$srcdir/radio-payload.LICENSE" "$pkgdir/usr/share/licenses/$pkgname/radio-payload.LICENSE"
