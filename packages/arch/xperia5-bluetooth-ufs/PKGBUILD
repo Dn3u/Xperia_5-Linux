@@ -1,15 +1,17 @@
 pkgname=xperia5-bluetooth-ufs
 pkgver=1
-pkgrel=1
+pkgrel=2
 pkgdesc='Sony Xperia 5 Bluetooth boot integration for UFS firmware'
 arch=(aarch64)
 license=('GPL-2.0-only')
 depends=(bluez bluez-utils coreutils grep systemd xperia5-radio)
+source=(bluetooth-ufs xperia5-bluetooth-ufs.service)
 
 package() {
-    install -Dm755 "$startdir/bluetooth-ufs" "$pkgdir/usr/lib/xperia5/bluetooth-ufs"
+    install -Dm755 "$srcdir/bluetooth-ufs" "$pkgdir/usr/lib/xperia5/bluetooth-ufs"
     local units="$pkgdir/usr/lib/systemd/system"
-    install -Dm644 "$startdir/xperia5-bluetooth-ufs.service" "$units/xperia5-bluetooth-ufs.service"
+    install -Dm644 "$srcdir/xperia5-bluetooth-ufs.service" "$units/xperia5-bluetooth-ufs.service"
     install -d "$units/bluetooth.service.wants"
     ln -s ../xperia5-bluetooth-ufs.service "$units/bluetooth.service.wants/"
 }
+sha256sums=('4c1be8518f55c52a430957679c91f859cf6066a7d03c14ff53d443ac8ebd2444' '0379d79eaaeb1b8580a3cde8b96a47c6ceacbbf85a7288c1d0356b152b16747d' )

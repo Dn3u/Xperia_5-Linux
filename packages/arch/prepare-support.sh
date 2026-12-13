@@ -72,6 +72,7 @@ if [[ -n "$radio" ]]; then
     install -Dm0644 "$radio_license" "$work/output/radio-payload.LICENSE"
     mkdir "$work/radio"
     cp -a "$radio/." "$work/radio/"
+    link_unit "$work/radio" multi-user.target wants xperia5-firmware-map.service
     link_unit "$work/radio" multi-user.target wants xperia5-radio.service
     for mount_unit in "$work/radio/usr/lib/systemd/system/"*.mount; do
         link_unit "$work/radio" multi-user.target wants "${mount_unit##*/}"

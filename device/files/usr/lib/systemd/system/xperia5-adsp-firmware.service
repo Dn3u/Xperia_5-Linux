@@ -1,7 +1,8 @@
 [Unit]
 Description=Start Xperia 5 audio DSP from the UFS firmware mount
 ConditionPathExists=/run/xperia5-firmware/linux/sony/sov41/adsp.mdt
-After=run-xperia5\x2dfirmware-modem.mount
+Requires=xperia5-firmware-map.service
+After=xperia5-firmware-map.service
 Before=display-manager.service sound.target
 
 [Service]

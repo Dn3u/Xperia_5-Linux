@@ -1,0 +1,13 @@
+[Unit]
+Description=Map verified Xperia 5 firmware from read-only UFS mounts
+RequiresMountsFor=/run/xperia5-firmware/modem /run/xperia5-firmware/bluetooth /run/xperia5-firmware/vendor-b
+Before=xperia5-radio.service xperia5-adsp-firmware.service xperia5-sensors.service xperia5-bluetooth-ufs.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/xperia5-radio/map-firmware.sh
+RemainAfterExit=yes
+TimeoutStartSec=15s
+
+[Install]
+WantedBy=multi-user.target

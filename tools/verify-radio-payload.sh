@@ -13,16 +13,19 @@ if [[ ! -f "$overlay/$unit" || -L "$overlay/$unit" || ! -d "$assets" || -L "$ass
     printf 'Expected a regular Xperia radio service and an assets directory\n' >&2
     exit 1
 fi
-for script in runtime.sh radio.sh provision-pool.sh stage-stock-firmware.sh sony-runtime.sh sony-qmi.py sony-online.sh make-wcn3990-board.py; do
+for script in runtime.sh radio.sh provision-pool.sh stage-stock-firmware.sh map-firmware.sh sony-runtime.sh sony-qmi.py sony-online.sh make-wcn3990-board.py; do
     test -x "$assets/$script"
 done
+test -s "$assets/stock-firmware.map"
+test -f "$overlay/usr/lib/systemd/system/xperia5-firmware-map.service"
 for helper in qrtr-all tqftpserv-all observe-sony-services pool-watchdog memshare-pool rmtfs-readback; do
     test -x "$assets/payload/$helper"
 done
 test -z "$(find "$assets" ! -type d ! -type f -print -quit)"
 test -z "$(find "$assets" -mindepth 1 -maxdepth 1 ! -name payload \
     ! -name runtime.sh ! -name radio.sh ! -name provision-pool.sh \
-    ! -name stage-stock-firmware.sh ! -name sony-runtime.sh ! -name sony-qmi.py ! -name sony-online.sh ! -name make-wcn3990-board.py -print -quit)"
+    ! -name stage-stock-firmware.sh ! -name map-firmware.sh ! -name stock-firmware.map \
+    ! -name sony-runtime.sh ! -name sony-qmi.py ! -name sony-online.sh ! -name make-wcn3990-board.py -print -quit)"
 if [[ -n "$(find "$assets" \( -name efs -o -name 'modem_fs*' -o -name modem_fsg \
     -o -name bluetooth-address -o -name wifi-address -o -name wifi-association.env \) -print -quit)" ]]; then
     printf 'The Xperia radio payload includes device-specific state\n' >&2

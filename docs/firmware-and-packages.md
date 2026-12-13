@@ -4,7 +4,7 @@
 
 本项目使用的厂商文件以 **Xperia 5（Bahamut）的非官方 LineageOS 20** 为来源。该发布帖也包含 Xperia 1 和其他 LineageOS 版本，请选择 Xperia 5 的 LineageOS 20。使用入门指南前，先确认本机分区布局和文件来源。 [LineageOS 发布帖](https://xdaforums.com/t/rom-unofficial-lineageos-20-21-22-for-xperia-1-5.4630585/) · [入门指南](getting-started.md)
 
-GitHub 打包源码中的 radio 配置默认通过 systemd 的 `.mount` 单元，只读挂载 `modem_b`、`bluetooth_b` 和 `vendor_b`，运行时直接读取其中的固件。使用 `prepare-support.sh --radio-overlay` 生成 radio 包时，构建脚本会把这些挂载单元加入 `multi-user.target`。 [systemd 挂载单元](../device/radio/usr/lib/systemd/system)
+GitHub 打包源码中的 radio 配置默认通过 systemd 的 `.mount` 单元，只读挂载 `modem_b`、`bluetooth_b` 和 `vendor_b`，运行时直接读取其中的固件。挂载后，`xperia5-firmware-map.service` 核对文件校验值，在 `/run/xperia5-firmware/linux` 建立内核所需的固件路径。使用 `prepare-support.sh --radio-overlay` 生成 radio 包时，构建脚本会把挂载和固件映射单元加入 `multi-user.target`。 [systemd 单元](../device/radio/usr/lib/systemd/system)
 
 ## 需要自行提取的文件
 
@@ -43,6 +43,14 @@ bash tools/verify-radio-payload.sh /path/to/local-radio-overlay
 
 需要按实机配置启用传感器时，再加 --sensor-assets 指向含 AArch64 qrtr-all 和 sensor-rpc.tar.gz 的本地目录。该运行时归档应包含与部署匹配的 Hexagon RPC 和传感器配置。基础包可以独立生成，完整无线和传感器集成依赖上述本地载荷。当前仓库尚不能仅凭两份克隆重建全部 radio、传感器及厂商运行时。
 
-本地构建 adbd 时运行 [build-adbd.sh](../packages/arch/xperia5-adbd/build-adbd.sh)。可选蜂窝 WAN 模块的 [build-ipa.sh](../packages/arch/xperia5-ipa-wan/build-ipa.sh) 接受内核源码树和构建目录。按本地输出更新对应二进制输入的 PKGBUILD 校验值，再用 makepkg 构建。
+部分 `PKGBUILD` 需要先在本地生成构建输入。
+
+| 生成文件 | 生成方式 |
+| --- | --- |
+| `adbd` | 在目标架构或交叉编译环境运行 [build-adbd.sh](../packages/arch/xperia5-adbd/build-adbd.sh)。 |
+| `headers.tar.zst` | 从匹配的内核源码和构建输出运行 [prepare-source.sh](../packages/arch/xperia5-headers/prepare-source.sh)。脚本同时生成带校验值的 `PKGBUILD`。 |
+| `ipa.ko` | 用匹配的内核源码和构建目录运行 [build-ipa.sh](../packages/arch/xperia5-ipa-wan/build-ipa.sh)。 |
+
+生成 `adbd` 或 `ipa.ko` 后，按本地输出更新对应 `PKGBUILD` 的校验值，再运行 `makepkg`。
 
 项目自有源码采用 GPL-2.0-only；第三方源码和本地载荷适用各自许可。

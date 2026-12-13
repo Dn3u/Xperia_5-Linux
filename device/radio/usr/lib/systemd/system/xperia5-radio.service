@@ -5,7 +5,8 @@ ConditionPathExists=/var/lib/xperia5-radio/modem_fs1
 ConditionPathExists=/var/lib/xperia5-radio/modem_fs2
 ConditionPathExists=/var/lib/xperia5-radio/modem_fsg
 RequiresMountsFor=/run/xperia5-firmware/modem /run/xperia5-firmware/vendor-b
-After=local-fs.target NetworkManager.service
+Requires=xperia5-firmware-map.service
+After=local-fs.target NetworkManager.service xperia5-firmware-map.service
 
 [Service]
 Type=notify
