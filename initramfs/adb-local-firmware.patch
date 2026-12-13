@@ -1,0 +1,94 @@
+--- a/init
++++ b/init
+@@ -32,35 +32,42 @@
+-	mode=${1:-normal}
+-	# The port cannot export ACM while it is a USB host.
+-	[ -e /sys/class/udc/a600000.usb ] || return 1
+-	G=/sys/kernel/config/usb_gadget/x5
+-	mkdir -p "$G"
+-	(
+-		cd "$G" || exit 1
+-		echo 0x18d1 > idVendor
+-		echo 0xd001 > idProduct
+-		mkdir -p strings/0x409 configs/c.1/strings/0x409 functions/acm.usb0
+-		echo QV7111U727       > strings/0x409/serialnumber
+-		echo Sony             > strings/0x409/manufacturer
+-		if [ "$mode" = rescue ]; then
+-			echo "Xperia 5 Rescue" > strings/0x409/product
+-			echo "ACM" > configs/c.1/strings/0x409/configuration
+-		else
+-			echo "Xperia 5 Linux" > strings/0x409/product
+-			echo "acm+ecm" > configs/c.1/strings/0x409/configuration
+-			mkdir -p functions/ecm.usb0
+-			echo 02:9c:cd:fe:bc:01 > functions/ecm.usb0/dev_addr || exit 1
+-			echo 02:9c:cd:fe:bc:02 > functions/ecm.usb0/host_addr || exit 1
+-			ln -sf functions/ecm.usb0 configs/c.1/
+-		fi
+-		echo 896 > configs/c.1/MaxPower || exit 1
+-		echo 0 > functions/acm.usb0/protocol ||
+-			say "Could not set ACM console protocol"
+-		ln -sf functions/acm.usb0 configs/c.1/
+-		if ! echo a600000.usb > UDC; then
+-			[ "$mode" = normal ] || exit 1
+-			say "Could not bind ACM and ECM, retrying with ACM"
+-			rm configs/c.1/ecm.usb0 || exit 1
+-			echo "ACM" > configs/c.1/strings/0x409/configuration
+-			echo a600000.usb > UDC || exit 1
+-		fi
+-	) || return 1
++    mode=${1:-network}
++    [ -e /sys/class/udc/a600000.usb ] || return 1
++    G=/sys/kernel/config/usb_gadget/x5
++    mkdir -p "$G"
++    (
++        cd "$G" || exit 1
++        echo 0x18d1 > idVendor
++        echo 0xd001 > idProduct
++        mkdir -p strings/0x409 configs/c.1/strings/0x409
++        echo QV7111U727 > strings/0x409/serialnumber
++        echo Sony > strings/0x409/manufacturer
++        echo 896 > configs/c.1/MaxPower || exit 1
++        case "$mode" in
++            rescue)
++                echo "Xperia 5 Rescue" > strings/0x409/product
++                echo "ACM" > configs/c.1/strings/0x409/configuration
++                mkdir -p functions/acm.usb0
++                echo 0 > functions/acm.usb0/protocol || say "Could not set ACM console protocol"
++                ln -sf functions/acm.usb0 configs/c.1/ || exit 1
++                echo a600000.usb > UDC || exit 1
++                ;;
++            network|adb)
++                echo "Xperia 5 Linux" > strings/0x409/product
++                if [ "$mode" = network ]; then
++                    echo "ADB + ECM" > configs/c.1/strings/0x409/configuration
++                    mkdir -p functions/ecm.usb0
++                    echo 02:9c:cd:fe:bc:01 > functions/ecm.usb0/dev_addr || exit 1
++                    echo 02:9c:cd:fe:bc:02 > functions/ecm.usb0/host_addr || exit 1
++                    ln -sf functions/ecm.usb0 configs/c.1/ || exit 1
++                    if ! echo a600000.usb > UDC; then
++                        say "Could not bind ECM, leaving the USB gadget available to ADB"
++                        unlink configs/c.1/ecm.usb0 || exit 1
++                        echo "ADB" > configs/c.1/strings/0x409/configuration
++                    fi
++                else
++                    # The ADB service binds the gadget once its FunctionFS endpoints are open.
++                    echo "ADB" > configs/c.1/strings/0x409/configuration
++                fi
++                ;;
++            *) exit 1 ;;
++        esac
++    ) || return 1
+@@ -257 +264,5 @@
+-    start_gadget || say "USB gadget unavailable"
++    gadget_mode=network
++    if [ -f /newroot/etc/xperia5/usb-network-disabled ]; then
++        gadget_mode=adb
++    fi
++    start_gadget "$gadget_mode" || say "USB gadget unavailable"
+@@ -264 +275,5 @@
+-/bin/xperia5-stock-firmware /newroot/run || say "UFS firmware unavailable during early boot"
++if [ -d /newroot/usr/lib/xperia5-firmware/kernel ]; then
++    printf '%s' /usr/lib/xperia5-firmware/kernel >/sys/module/firmware_class/parameters/path
++else
++    say "Local Xperia 5 firmware package is missing from the selected root"
++fi

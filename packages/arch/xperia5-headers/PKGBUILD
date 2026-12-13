@@ -1,10 +1,10 @@
 pkgname=xperia5-headers
 pkgver=6.18.64
-pkgrel=796.1
+pkgrel=798.1
 arch=(aarch64)
 pkgdesc='Headers and build tools for the Xperia 5 Linux kernel'
 license=(GPL-2.0-only)
-depends=('xperia5-modules=6.18.64-796.1' gcc make binutils)
+depends=('xperia5-modules=6.18.64-798.1' gcc make binutils)
 options=(!strip !debug)
 source=(headers.tar.zst)
 _kernelrelease=6.18.64-Xperia5

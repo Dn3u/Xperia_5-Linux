@@ -2,7 +2,7 @@
 pkgbase=xperia5-support
 pkgname=(xperia5-hardware xperia5-modules @RADIO_PACKAGE@)
 pkgver=6.18.64
-pkgrel=796.1
+pkgrel=798.1
 arch=(aarch64)
 license=(GPL-2.0-only)
 options=(!strip !debug)

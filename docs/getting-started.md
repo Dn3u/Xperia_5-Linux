@@ -2,7 +2,7 @@
 
 ## 适用范围
 
-主验证设备为 Xperia 5 第一代 SOV41（Bahamut，SM8150），运行 Arch Linux ARM 和 KDE Plasma。Linux 6.18.64 源码来自 [独立内核仓库](https://github.com/Dn3u/Xperia_5-Kernel_6.18.64)。源码以 #796 实机基线为基础，发布版移除了未启用的诊断代码和本机绝对路径。下列步骤面向开发者，覆盖本地构建和已有 Linux boot 模板的更新。若设备还没有经过验证的 Linux 启动环境，应先准备该机对应的原厂恢复方案。
+主验证设备为 Xperia 5 第一代 SOV41（Bahamut，SM8150），运行 Arch Linux ARM 和 KDE Plasma。Linux 6.18.64 源码来自独立内核仓库。#799 在 #796 实机基线的基础上补齐 ext4 配额配置，并在 initramfs 内确认启动槽。下列步骤覆盖本地构建和已有 Linux boot 模板的更新。若设备还没有经过验证的 Linux 启动环境，应先准备该机对应的原厂恢复方案。 [内核源码](https://github.com/Dn3u/Xperia_5-Kernel_6.18.64)
 
 ## 1. 准备输入
 
@@ -17,13 +17,16 @@
 在主仓库中生成 initramfs，并从已在同一台手机上验证过的 Linux boot 模板提取内置的 Bahamut DTB。使用事先保存的模板 SHA-256。用于内部 UFS 启动的模板需要已实际从 UFS 启动。
 
 ```sh
-./initramfs/build.sh /path/to/static-aarch64-busybox /path/to/xperia5-initramfs.cpio
+./initramfs/build.sh /path/to/static-aarch64-busybox \
+  /path/to/xperia5-initramfs.cpio adb-local-firmware
 python3 tools/replace-linux-kernel.py \
   --template /path/to/verified-linux-boot.img \
   --template-sha256 <recorded-sha256> \
   --extract-board-dtb \
   --output /path/to/xperia5-board.dtb
 ```
+
+`adb-local-firmware` 对应已验收的 #799 启动镜像，需要主系统安装 ADB 和本地固件包。省略最后一个参数会构建使用 USB ACM 和固件分区的配置。构建 ADB 配置另需 `patch`。
 
 在内核仓库使用新的 `out` 目录执行以下命令。内核会把该 DTB 嵌入 Image，保留已验收的 UFS 主控、PHY 和供电配置。直接用内核源码树生成的 Bahamut DTB 会沿用禁用的 UFS 节点。设置空的 LOCALVERSION 可避免在无标签的 Git 工作树中附加加号，保持模块版本为 6.18.64-Xperia5。
 

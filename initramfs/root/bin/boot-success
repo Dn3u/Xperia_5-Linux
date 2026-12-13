@@ -1,0 +1,34 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+mark_boot_success() {
+    [ ! -e /run/x5-slot-marked ] || return 0
+    tr '\000' '\n' < /proc/device-tree/compatible | grep -Fxq sony,bahamut-generic || return 1
+    reported=
+    slot_prop=/proc/device-tree/firmware/android/slot_suffix
+    if [ -r "$slot_prop" ]; then
+        reported=$(tr -d '\000' < "$slot_prop")
+    fi
+    for boot_arg in $(cat /proc/cmdline); do
+        case "$boot_arg" in
+            androidboot.slot_suffix=*)
+                suffix=${boot_arg#*=}
+                [ -z "$reported" ] || [ "$reported" = "$suffix" ] || return 1
+                reported=$suffix
+                ;;
+        esac
+    done
+    for entry in /sys/class/block/sd*; do
+        [ ! -e "$entry/partition" ] || continue
+        case "$(readlink -f "$entry/device")" in
+            */1d84000.ufshc/*) ;;
+            *) continue ;;
+        esac
+        if status=$(/bin/mark-boot-success "/dev/${entry##*/}" "$reported" 2>/dev/null); then
+            say "$status"
+            : > /run/x5-slot-marked
+            return 0
+        fi
+    done
+    return 1
+}

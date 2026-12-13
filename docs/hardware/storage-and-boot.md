@@ -12,13 +12,15 @@
 
 ## 根文件系统
 
-SOV41 的主验证配置把 Arch Linux ARM 放在 UFS 的 userdata 分区，使用 Btrfs。microSD 也用于移植与运行验证。initramfs 按 microSD、USB、UFS 的顺序检查候选根。默认扫描 microSD 上可用的分区，对 USB 和 UFS 则匹配 GPT 分区名 userdata。显式指定 UUID、PARTUUID 或 PARTLABEL 时仍按传输类型筛选。识别条件和顺序以 [initramfs 源码](../../initramfs/root/init)为准。
+SOV41 的主验证配置把 Arch Linux ARM 放在 UFS 的 userdata 分区，Btrfs 和 ext4 均已验证启动。#799 启用了 `CONFIG_QFMT_V2`，带用户、组和项目配额的 ext4 测试卷已通过读写和离线检查。microSD 也用于移植与运行验证。initramfs 按 microSD、USB、UFS 的顺序检查候选根。默认扫描 microSD 上可用的分区，对 USB 和 UFS 则匹配 GPT 分区名 userdata。显式指定 UUID、PARTUUID 或 PARTLABEL 时仍按传输类型筛选。 [initramfs 源码](../../initramfs/root/init)
 
 #796 的 UFS 根分区实测枚举为 /dev/sda77。Linux 也为 USB 大容量存储分配 /dev/sdX，枚举次序可能变化，日常配置优先使用经核实的分区标识。UFS 固件分区按需只读挂载，参见[固件来源](../firmware-and-packages.md)。
 
 ## 救援与内核模块
 
 无法找到可启动根时，initramfs 大约 30 秒后进入 BusyBox 救援。USB ACM 可用时，电脑能访问救援控制台；若没有枚举，可用屏幕来区分救援、充电界面和早期启动故障。救援环境可正常重启、进入 fastboot 和关机。EDL 曾短暂枚举，持续可用性未验收。
+
+#799 在 initramfs 阶段确认本次启动的槽。内置 UFS 可读写、主备 GPT 一致且只有一个活动启动槽时，会写入该槽的启动成功位。进入 BusyBox 救援也算成功。实机停在救援环境时已确认 fastboot 报告 `slot-successful:b: yes`，正常启动也已通过。
 
 #796 已验证内核头文件可构建 AArch64 模块，连续三轮加载和卸载通过。USB 光驱和软驱相关支持有配套模块，具体介质和文件系统需分别验证。配套源码构建应使用同一次构建的 Image、模块和内核头。
 
