@@ -4,7 +4,9 @@
 import argparse
 import hashlib
 import struct
+import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from fdtlib import Fdt
 from mkboot import build_header, page_align, parse_header, split_sections
@@ -56,13 +58,79 @@ def board_dtb(kernel):
     return matches[0]
 
 
-def replace(template, image, expected_hash):
+def dt_properties(blob):
+    tree = Fdt(blob)
+    return {(node, name): bytes(tree.blob[offset:offset + size])
+            for node, name, offset, size in tree.walk()}
+
+
+def panel_reset_properties(board):
+    """Only enable the tested GPIO6 reset hold on a matching boot template."""
+    props = dt_properties(board)
+    tlmm = "soc@0/pinctrl@3100000"
+    panel = "soc@0/display-subsystem@ae00000/dsi@ae94000/panel@0"
+    state = f"{tlmm}/panel-reset-hold-state"
+    controller = props.get((tlmm, "phandle"))
+    if (not controller or len(controller) != 4 or
+            props.get((panel, "compatible")) != b"sony,bahamut-panel\0" or
+            props.get((panel, "reset-gpios")) != controller + struct.pack(">II", 6, 1)):
+        raise ValueError("template does not describe the verified active-low GPIO6 OLED reset")
+
+    handle = struct.pack(">I", 0x20000)
+    expected = {
+        (tlmm, "pinctrl-names"): b"default\0",
+        (tlmm, "pinctrl-0"): handle,
+        (state, "pins"): b"gpio6\0",
+        (state, "phandle"): handle,
+        (state, "output-low"): b"",
+    }
+    if any(key in props for key in expected):
+        if all(props.get(key) == value for key, value in expected.items()):
+            return props
+        raise ValueError("template already has an incompatible panel reset pinctrl state")
+    if any(name in ("phandle", "linux,phandle") and value == handle
+           for (_, name), value in props.items()):
+        raise ValueError("panel reset pinctrl phandle is already in use")
+    return props | expected
+
+
+def add_panel_reset_hold(board):
+    expected = panel_reset_properties(board)
+    if dt_properties(board) == expected:
+        return board
+
+    tlmm = "/soc@0/pinctrl@3100000"
+    state = f"{tlmm}/panel-reset-hold-state"
+    with TemporaryDirectory() as scratch:
+        path = Path(scratch) / "bahamut.dtb"
+        path.write_bytes(board)
+        for options, tail in (
+            (("-c",), (state,)),
+            (("-t", "s"), (state, "pins", "gpio6")),
+            (("-t", "x"), (state, "phandle", "20000")),
+            ((), (state, "output-low")),
+            (("-t", "s"), (tlmm, "pinctrl-names", "default")),
+            (("-t", "x"), (tlmm, "pinctrl-0", "20000")),
+        ):
+            subprocess.run(("fdtput", *options, path, *tail), check=True)
+        result = path.read_bytes()
+    if dt_properties(result) != expected:
+        raise ValueError("the resulting DTB differs beyond the verified GPIO6 reset hold")
+    return result
+
+
+def replace(template, image, expected_hash, panel_reset_hold=False):
     header, sections = read_template(template, expected_hash)
     if image[0x38:0x3c] != b"ARMd":
         raise ValueError("replacement kernel must be an uncompressed ARM64 Image")
     if image[0x08:0x10] != sections["kernel"][0x08:0x10]:
         raise ValueError("ARM64 Image text offset differs from the template")
-    if board_dtb(image) != board_dtb(sections["kernel"]):
+    original_board = board_dtb(sections["kernel"])
+    candidate_board = board_dtb(image)
+    if panel_reset_hold:
+        if dt_properties(candidate_board) != panel_reset_properties(original_board):
+            raise ValueError("replacement DTB differs beyond the verified GPIO6 reset hold")
+    elif candidate_board != original_board:
         raise ValueError("replacement embedded Bahamut DTB differs from the verified template")
     page = header["page_size"]
     keys = ("kernel", "ramdisk", "second", "dtb")
@@ -86,6 +154,8 @@ def main():
     action.add_argument("--image", type=Path)
     action.add_argument("--extract-board-dtb", action="store_true",
                         help="extract the DTB embedded in the verified template kernel")
+    parser.add_argument("--panel-reset-hold", action="store_true",
+                        help="apply or verify the known Bahamut GPIO6 early panel reset hold")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
@@ -93,11 +163,14 @@ def main():
         if args.extract_board_dtb:
             _, sections = read_template(template, args.template_sha256)
             result = board_dtb(sections["kernel"])
+            if args.panel_reset_hold:
+                result = add_panel_reset_hold(result)
         else:
-            result = replace(template, args.image.read_bytes(), args.template_sha256)
+            result = replace(template, args.image.read_bytes(), args.template_sha256,
+                             panel_reset_hold=args.panel_reset_hold)
         with args.output.open("xb") as stream:
             stream.write(result)
-    except (ValueError, OSError, struct.error) as error:
+    except (ValueError, OSError, struct.error, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
     print(f"{hashlib.sha256(result).hexdigest()}  {args.output}")
 

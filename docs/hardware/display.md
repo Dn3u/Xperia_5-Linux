@@ -4,7 +4,7 @@
 
 Xperia 5 的 OLED 由 MSM DPU 和 DSI 驱动，通过 DRM/KMS 向桌面公开显示模式和 HDR 能力。KDE Plasma 使用原生显示设置调整方向、缩放、亮度和 HDR。触控通过 Linux 输入子系统提供。接入外屏并在显示设置中关闭内屏时，内屏触控也会禁用；重新启用内屏后触控恢复。
 
-开机时，Sony Logo 消失与 Linux 点亮内屏之间仍可能短暂出现白色竖线。面板接管后的实际显示可单独核对。
+TLMM 初始化时先用 GPIO6 保持 OLED 复位，等 DRM 准备点屏才释放。SOV41 上已验证从 fastboot 和 Arch 重启时，原先的亮白竖线被黑屏过渡取代，随后内屏和 Arch 正常启动。一次复测仍短暂出现几条细横线。用旧 boot 模板构建时，按入门指南更新内置设备树。 [构建方法](../getting-started.md)
 
 ## 外屏
 

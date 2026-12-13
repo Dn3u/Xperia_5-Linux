@@ -267,7 +267,7 @@ index 3f7b0b6a1..e6f7901c2 100644
  			compatible = "qcom,pm8150b-vbus-reg";
  			status = "disabled";
 diff --git a/arch/arm64/boot/dts/qcom/sm8150-sony-xperia-kumano-bahamut.dts b/arch/arm64/boot/dts/qcom/sm8150-sony-xperia-kumano-bahamut.dts
-index b27804032..60ea17a05 100644
+index b27804032..58a5aecaa 100644
 --- a/arch/arm64/boot/dts/qcom/sm8150-sony-xperia-kumano-bahamut.dts
 +++ b/arch/arm64/boot/dts/qcom/sm8150-sony-xperia-kumano-bahamut.dts
 @@ -11,6 +11,32 @@ / {
@@ -303,7 +303,7 @@ index b27804032..60ea17a05 100644
  };
  
  &framebuffer {
-@@ -18,3 +44,98 @@ &framebuffer {
+@@ -18,3 +44,108 @@ &framebuffer {
  	height = <2520>;
  	stride = <(1080 * 4)>;
  };
@@ -356,6 +356,15 @@ index b27804032..60ea17a05 100644
 +};
 +
 +&tlmm {
++	pinctrl-names = "default";
++	pinctrl-0 = <&panel_reset_hold>;
++
++	/* Keep the OLED in reset until the DSI panel driver prepares it. */
++	panel_reset_hold: panel-reset-hold-state {
++		pins = "gpio6";
++		output-low;
++	};
++
 +	ts_default: touchscreen-default-state {
 +		pins = "gpio54", "gpio122";
 +		function = "gpio";
@@ -390,6 +399,7 @@ index b27804032..60ea17a05 100644
 +	bahamut_panel: panel@0 {
 +		compatible = "sony,bahamut-panel";
 +		reg = <0>;
++		reset-gpios = <&tlmm 6 GPIO_ACTIVE_LOW>;
 +
 +		port {
 +			bahamut_panel_in: endpoint {
@@ -13339,10 +13349,10 @@ index 3615a761b..9219659f9 100644
 +obj-$(CONFIG_DRM_PANEL_SONY_BAHAMUT) += panel-sony-bahamut.o
 diff --git a/drivers/gpu/drm/panel/panel-sony-bahamut.c b/drivers/gpu/drm/panel/panel-sony-bahamut.c
 new file mode 100644
-index 000000000..be18d6d94
+index 000000000..d02e8cab9
 --- /dev/null
 +++ b/drivers/gpu/drm/panel/panel-sony-bahamut.c
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,381 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Sony Xperia 5 (bahamut) AMOLED panel - minimal command-mode DSI panel.
@@ -13457,7 +13467,8 @@ index 000000000..be18d6d94
 +	}
 +
 +	if (ctx->reset_gpio) {
-+		ret = gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++		/* Preserve the pin's boot state until the first modeset. */
++		ret = gpiod_direction_output(ctx->reset_gpio, 1);
 +		if (ret)
 +			goto disable_supplies;
 +		usleep_range(1000, 2000);
@@ -13669,7 +13680,7 @@ index 000000000..be18d6d94
 +	else
 +		ctx->num_supplies = ARRAY_SIZE(ctx->supplies);
 +
-+	ctx->reset_gpio = devm_gpiod_get_optional(&dsi->dev, "reset", GPIOD_OUT_HIGH);
++	ctx->reset_gpio = devm_gpiod_get_optional(&dsi->dev, "reset", GPIOD_ASIS);
 +	if (IS_ERR(ctx->reset_gpio))
 +		return PTR_ERR(ctx->reset_gpio);
 +

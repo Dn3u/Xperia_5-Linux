@@ -11,6 +11,7 @@
 - 已经在同一台手机上启动过的 64 MiB Linux boot 镜像及事先保存的 SHA-256。原厂 Android boot 与带 AVB 尾部的镜像需要分别处理。
 - 能运行 AArch64 Linux 的根目录，包含可执行的 /sbin/init。当前验证的是 Arch Linux ARM，可以先在 microSD 上准备 ext4 或 Btrfs 根再测试。现有 UFS 中的数据和固件分区保持原样。
 - 可按需要准备本地 LineageOS 20 厂商文件和标准发行版软件包。见[软件包和固件](firmware-and-packages.md)。
+- 如需在旧 boot 模板上应用内屏启动修复，安装设备树工具包提供的 `fdtput`。
 
 ## 2. 构建 initramfs、DTB、内核和模块
 
@@ -22,7 +23,7 @@
 python3 tools/replace-linux-kernel.py \
   --template /path/to/verified-linux-boot.img \
   --template-sha256 <recorded-sha256> \
-  --extract-board-dtb \
+  --extract-board-dtb --panel-reset-hold \
   --output /path/to/xperia5-board.dtb
 ```
 
@@ -36,6 +37,8 @@ python3 tools/replace-linux-kernel.py \
 ```
 
 救援工具目录可作为第四个参数传入。该目录包含 `rescue/bin/`、`usr/lib/`（包括工具所用的 AArch64 glibc 加载器和共享库）及 `etc/mke2fs.conf`。这些工具应从同一套 AArch64 发行版软件包准备，并在本地构建时加入 initramfs。
+
+对于已验收且使用低电平有效 GPIO6 的 SOV41，`--panel-reset-hold` 会在提取出的 DTB 上加入启动时的 OLED 复位状态。模板已包含正确的复位状态时，在提取和打包命令中都可省略该选项。
 
 在内核仓库使用新的 `out` 目录执行以下命令。内核会把该 DTB 嵌入 Image，保留已验收的 UFS 主控、PHY 和供电配置。直接用内核源码树生成的 Bahamut DTB 会沿用禁用的 UFS 节点。设置空的 LOCALVERSION 可避免在无标签的 Git 工作树中附加加号，保持模块版本为 6.18.64-Xperia5。
 
@@ -55,12 +58,13 @@ make O=out INSTALL_MOD_PATH=/path/to/staged-modules INSTALL_MOD_STRIP=1 modules_
 
 ## 3. 制作本地 boot 镜像
 
-返回主仓库，用同一模板制作镜像。工具会核对新内核的内置设备树与模板一致，再替换原始 ARM64 Image，保留模板的 ramdisk、命令行、外部 DTB 和其他启动头信息。早期用户态本身已通过上一步嵌入新内核。
+返回主仓库，用同一模板制作镜像。如果提取时用了 `--panel-reset-hold`，打包时也加上该选项，让工具核对内置设备树只增加了对应的复位状态。工具保留模板的 ramdisk、命令行、外部 DTB 和其他启动头信息。早期用户态本身已通过上一步嵌入新内核。
 
 ```sh
 python3 tools/replace-linux-kernel.py \
   --template /path/to/verified-linux-boot.img \
   --template-sha256 <recorded-sha256> \
+  --panel-reset-hold \
   --image /path/to/kernel/out/arch/arm64/boot/Image \
   --output /path/to/xperia5-linux-boot.img
 ```
