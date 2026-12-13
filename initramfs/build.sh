@@ -19,8 +19,6 @@ case "$profile" in
     acm) ;;
     adb-local-firmware)
         patch --batch --forward --fuzz=0 -d "$scratch" -p1 < "$here/adb-local-firmware.patch"
-        unlink "$scratch/bin/xperia5-stock-firmware"
-        unlink "$scratch/etc/xperia5-stock-firmware"
         ;;
     *) printf 'Unknown initramfs profile: %s\n' "$profile" >&2; exit 1 ;;
 esac

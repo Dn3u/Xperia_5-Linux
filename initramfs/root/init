@@ -43,14 +43,17 @@ start_gadget() {
 		echo Sony             > strings/0x409/manufacturer
 		if [ "$mode" = rescue ]; then
 			echo "Xperia 5 Rescue" > strings/0x409/product
-			echo "ACM" > configs/c.1/strings/0x409/configuration
 		else
 			echo "Xperia 5 Linux" > strings/0x409/product
+		fi
+		if [ "$mode" = normal ]; then
 			echo "acm+ecm" > configs/c.1/strings/0x409/configuration
 			mkdir -p functions/ecm.usb0
 			echo 02:9c:cd:fe:bc:01 > functions/ecm.usb0/dev_addr || exit 1
 			echo 02:9c:cd:fe:bc:02 > functions/ecm.usb0/host_addr || exit 1
 			ln -sf functions/ecm.usb0 configs/c.1/
+		else
+			echo "ACM" > configs/c.1/strings/0x409/configuration
 		fi
 		echo 896 > configs/c.1/MaxPower || exit 1
 		echo 0 > functions/acm.usb0/protocol ||
@@ -254,12 +257,20 @@ say "local root $transport $node ($fs)"
 mark_boot_success || say "Boot slot confirmation unavailable"
 # The Type-C port is occupied when USB storage is the root device.
 if [ "$transport" != usb ]; then
-    start_gadget || say "USB gadget unavailable"
+    gadget_mode=normal
+    if [ -f /newroot/etc/xperia5/usb-network-disabled ]; then
+        gadget_mode=acm
+    fi
+    start_gadget "$gadget_mode" || say "USB gadget unavailable"
 fi
 
 for d in tmp run dev/shm; do
     mkdir -p "/newroot/$d"
     mount -t tmpfs -o size=400M none "/newroot/$d" 2>/dev/null || true
 done
-/bin/xperia5-stock-firmware /newroot/run || say "UFS firmware unavailable during early boot"
+if [ -d /newroot/usr/lib/xperia5-firmware/kernel ]; then
+    printf '%s' /usr/lib/xperia5-firmware/kernel >/sys/module/firmware_class/parameters/path
+else
+    say "Local Xperia 5 firmware package is missing from the selected root"
+fi
 exec switch_root /newroot /sbin/init
