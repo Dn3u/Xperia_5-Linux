@@ -4,20 +4,31 @@
 
 本项目使用的厂商文件以 **Xperia 5（Bahamut）的非官方 LineageOS 20** 为来源。该发布帖也包含 Xperia 1 和其他 LineageOS 版本，请选择 Xperia 5 的 LineageOS 20。使用入门指南前，先确认本机分区布局和文件来源。 [LineageOS 发布帖](https://xdaforums.com/t/rom-unofficial-lineageos-20-21-22-for-xperia-1-5.4630585/) · [入门指南](getting-started.md)
 
-GitHub 打包源码中的 radio 配置默认通过 systemd 的 `.mount` 单元，只读挂载 `modem_b`、`bluetooth_b` 和 `vendor_b`，运行时直接读取其中的固件。挂载后，`xperia5-firmware-map.service` 核对文件校验值，在 `/run/xperia5-firmware/linux` 建立内核所需的固件路径。使用 `prepare-support.sh --radio-overlay` 生成 radio 包时，构建脚本会把挂载和固件映射单元加入 `multi-user.target`。 [systemd 单元](../device/radio/usr/lib/systemd/system)
+固件在本机提取并构建为 Arch 软件包。#799 的 ACM 和 ADB 两版 boot 均从所选 Linux 根文件系统的 `/usr/lib/xperia5-firmware/kernel` 加载内核固件。Radio、蓝牙、传感器、通话和指纹使用软件包安装的文件，启动时无需挂载 Android 固件分区。厂商二进制和含这些文件的软件包只保存在本机。
 
-## 需要自行提取的文件
+## 准备固件软件包
 
-启用下列功能时，按对应包的要求从匹配的系统包或本机分区提取指定文件。
+将对应设备分区镜像从匹配的系统包解出，或从自己的设备读取到电脑。把 Android sparse 镜像用 `simg2img` 转为 raw 后，再从镜像只读提取文件。按下表整理到仓库外的目录。目录名 `vendor-b` 用于标识提取后的文件树，构建器不访问手机分区。
 
-| 本地输入 | 用途 | 位置与准备方法 |
-| --- | --- | --- |
-| 本地 libcammw.so | 相机模式表 | 从对应 vendor 取出，由 [xperia5-camera-firmware](../packages/arch/xperia5-camera-firmware) 在本地生成。可用 XPERIA5_CAMERA_VENDOR_LIBRARY 指向取出的文件。 |
-| Android Camera2 元数据导出 | 相机颜色参考 | 由 [xperia5-camera-color](../packages/arch/xperia5-camera-color) 本地处理，使用 XPERIA5_ANDROID_CAMERA_METADATA 指定输入。 |
-| Android 动态链接器和运行库 | 可选 radio 兼容运行时 | [暂存脚本](../tools/stage-sony-radio-runtime.sh)接受已提取的 Android AArch64 运行时目录。文件清单以脚本为准。 |
-| 本机的基带状态和校准 | 每机基带配置 | 单独保留在本机，不能作为通用固件复制到别的设备。 |
+| 本地输入 | 需要的内容 |
+| --- | --- |
+| `modem/image/` | 基带、WLAN、ADSP、SLPI、CDSP 和 VPU。文件名和校验以[映射表](../packages/arch/xperia5-firmware-local/stock-firmware.map)及 [radio 清单](../device/radio/usr/lib/xperia5-radio/payload/SHA256SUMS)为准。 |
+| `bluetooth/image/` | 蓝牙控制器补丁和配置。 |
+| `vendor-b/firmware/` | GPU、IPA、Egista 指纹可信应用。 |
+| `vendor-b/etc/wifi/bdwlan.bin` | 本机型号对应的 WLAN 板级数据。 |
+| `vendor-b/etc/acdbdata/` | `Sony_kumano_Global_cal.acdb` 和 `Sony_kumano_Speaker_cal.acdb`，用于生成通话校准表。 |
+| `firmware-5.bin` | WCN3990 `hw1.0` 固件，传入未压缩文件。发行版 firmware 包提供相同文件时可直接使用，脚本会检查参考 SHA-256。 |
+| 可选 Android radio 运行时 | 另提供 `linker64` 和 `lib/` 中的 AArch64 库。构建时用 `--android-runtime` 指定目录，同时从 `vendor-b/bin/` 和 `vendor-b/lib64/` 读取 Sony 配套库与服务。清单见[构建脚本](../tools/stage-sony-radio-runtime.sh)。 |
 
-从公开下载的系统包和设备本机分区提取时，保存原始包版本、设备型号及文件 SHA-256 到本地备查。GPU 桌面渲染使用发行版 Mesa，有适用上游文件时可以使用 linux-firmware，设备签名载荷仍需匹配本机配置。
+```sh
+mkdir /path/to/firmware-build
+./packages/arch/xperia5-firmware-local/prepare-source.py \
+  /path/to/extracted /path/to/firmware-5.bin /path/to/firmware-build
+cd /path/to/firmware-build
+makepkg
+```
+
+用 `pacman -U` 安装生成的 `xperia5-firmware-local`。相机模式表另由 [xperia5-camera-firmware](../packages/arch/xperia5-camera-firmware) 打包，构建时用 `XPERIA5_CAMERA_VENDOR_LIBRARY` 指定提取的 `vendor/lib/libcammw.so`。 [xperia5-camera-color](../packages/arch/xperia5-camera-color) 通过 `XPERIA5_ANDROID_CAMERA_METADATA` 接收本地导出的 Camera2 元数据并生成颜色参考。
 
 ## 生成基础设备包
 
@@ -32,16 +43,17 @@ mkdir -p /path/to/package-sources
 
 ## 可选 radio 与传感器输入
 
-已有与测试版本匹配的 radio 载荷时，可以将 [device/radio](../device/radio) 复制到本地暂存目录，把自备载荷放入 usr/lib/xperia5-radio/payload。清单由同目录的 SHA256SUMS 描述。准备目录时保留二进制的执行权限及来源许可，验证脚本会检查路径、校验值和不应打包的设备状态。
+在 Arch Linux ARM AArch64 构建环境中编译 [radio 辅助程序](../device/radio-src)，再准备 radio 和模块包。两个输出目录须为空。
 
 ```sh
-bash tools/verify-radio-payload.sh /path/to/local-radio-overlay
-./packages/arch/prepare-support.sh /path/to/staged-modules /path/to/empty-output \
-  --radio-overlay /path/to/local-radio-overlay \
-  --radio-license /path/to/local-radio-license
+make -C device/radio-src OUT=/path/to/radio-helpers
+mkdir /path/to/radio-overlay /path/to/package-sources
+./tools/prepare-radio-overlay.sh /path/to/radio-helpers /path/to/radio-overlay
+./packages/arch/prepare-support.sh /path/to/staged-modules /path/to/package-sources \
+  --radio-overlay /path/to/radio-overlay --radio-license "$PWD/LICENSE"
 ```
 
-需要按实机配置启用传感器时，再加 --sensor-assets 指向含 AArch64 qrtr-all 和 sensor-rpc.tar.gz 的本地目录。该运行时归档应包含与部署匹配的 Hexagon RPC 和传感器配置。基础包可以独立生成，完整无线和传感器集成依赖上述本地载荷。当前仓库尚不能仅凭两份克隆重建全部 radio、传感器及厂商运行时。
+进入 `/path/to/package-sources` 后执行 `makepkg`。用 `pacman -U` 安装生成的包和上面准备的固件包。要把传感器运行时装入 `xperia5-hardware`，加 `--sensor-assets` 指向包含刚编译的 `qrtr-all` 和本地准备的 `sensor-rpc.tar.gz` 的目录。该归档提供 Hexagon RPC 程序和与本机匹配的传感器配置。基带的 `modem_fs1`、`modem_fs2`、`modem_fsg` 是设备专属状态，由本机提供并保留在仅 root 可读的 `/var/lib/xperia5-radio`。
 
 部分 `PKGBUILD` 需要先在本地生成构建输入。
 

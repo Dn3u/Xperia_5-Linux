@@ -3,7 +3,7 @@
 | 想修改的部分 | 入口 |
 | --- | --- |
 | 启动、根卷搜索、关机充电、救援 | [initramfs 源码](../initramfs)及[存储与启动](hardware/storage-and-boot.md) |
-| 固件挂载和设备服务 | [device/radio](../device/radio)和[固件说明](firmware-and-packages.md) |
+| 固件打包和设备服务 | [packages/arch/xperia5-firmware-local](../packages/arch/xperia5-firmware-local)、[device/radio](../device/radio)和[固件说明](firmware-and-packages.md) |
 | Plasma 集成、ALSA UCM、WirePlumber、USB 网络 | [设备配置](../device/files) |
 | Arch 包配方、相机、指纹、语音、ADB | [packages/arch](../packages/arch) |
 | 显示、USB、UFS、充电、相机和视频的内核驱动 | [内核源码仓库](https://github.com/Dn3u/Xperia_5-Kernel_6.18.64)及[合并补丁](../patches/README.md) |

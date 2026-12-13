@@ -1,17 +1,17 @@
 pkgname=xperia5-voice
 pkgver=1
-pkgrel=12
+pkgrel=13
 pkgdesc='Xperia 5 Qualcomm modem voice PCM and local calibration'
 arch=(any)
 license=('MIT')
-depends=('q6voiced>=0.2.1+g2106175-5' alsa-utils callaudiod python-gobject util-linux pipewire-audio)
+depends=('q6voiced>=0.2.1+g2106175-5' alsa-utils callaudiod python-gobject util-linux pipewire-audio xperia5-firmware-local)
 options=(!debug)
 source=(q6voiced.conf 50-xperia5-voice.conf xperia5-voice-calibration
         xperia5-callaudio xperia5-callaudio-generator org.mobian_project.CallAudio.service
         xperia5-voice-pipewire)
 sha256sums=('f19a8cf20694b541ecb7fe0eefe5cf83a3b0e3b25338624ac1c388dd0a1a9e6e'
-            '42a278a011f79105450f0f9f803e6e89e6b065baa90ed4811259a9140a2360cd'
-            '38c89e392c96b4fe96947fa1575fa8b43ab702cc18237f16e7d9fd5455381e73'
+            'eda1b9929c941099f94392ae30de7849503d7077121647580f3bfae4d3c90784'
+            'b64f03f691d71fa6548eaa59a17b0ed9f0b3cf9d93e2f70de03003b85ff1b66e'
             '90b692021c39e765c9aa55b39f88ffbeb84a01c6d3ea535fdcf08a4a6e0db461'
             '1f7d45a176b61b2a913c51ffdfbd3b786c948987d90322e2b20715fa882c3766'
             '09418c3d0fa96b8b4ba0206ff163d322af55d7caa66eacb96c44b57ad9d95050'

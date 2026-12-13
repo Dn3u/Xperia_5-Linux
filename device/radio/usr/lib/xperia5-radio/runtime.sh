@@ -33,26 +33,21 @@ case "${1:-}" in
         find . -xdev -depth -mindepth 1 -delete
         cp -a -- "$assets/payload/." .
         if ! "$assets/stage-stock-firmware.sh" "$runtime/fw" "$runtime/SHA256SUMS"; then
-            printf 'Required modem and WLAN firmware unavailable from modem_b\n' >&2
+            printf 'Packaged modem or WLAN firmware unavailable\n' >&2
             exit 1
         fi
-        vendor_root=/run/xperia5-firmware/vendor-b
-        if ! findmnt -rn -o VFS-OPTIONS --mountpoint "$vendor_root" | grep -Eq '^ro(,|$)'; then
-            printf 'Required read-only vendor_b mount is unavailable\n' >&2
-            exit 1
-        fi
-        board="$vendor_root/etc/wifi/bdwlan.bin"
+        board=/usr/lib/xperia5-firmware/radio/bdwlan.bin
         board_dir="$runtime/fw/ath10k/WCN3990/hw1.0"
         ln -s "$board" "$board_dir/board.bin"
         "$assets/make-wcn3990-board.py" "$board" "$board_dir/board-2.bin"
         for vendor in sony qcom qca; do
-            stock="/run/xperia5-firmware/linux/$vendor"
+            stock="/usr/lib/xperia5-firmware/kernel/$vendor"
             if [[ -d "$stock" ]]; then
                 ln -s "$stock" "$runtime/fw/$vendor"
             fi
         done
         # QSEECOM requests the trusted application by its unqualified name.
-        for stock in /run/xperia5-firmware/linux/egista.{mdt,b00,b01,b02,b03,b04,b05,b06,b07}; do
+        for stock in /usr/lib/xperia5-firmware/kernel/egista.{mdt,b00,b01,b02,b03,b04,b05,b06,b07}; do
             if [[ -f "$stock" ]]; then
                 ln -s "$stock" "$runtime/fw/${stock##*/}"
             fi

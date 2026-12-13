@@ -1,8 +1,7 @@
 [Unit]
 Description=Xperia 5 Snapdragon sensor service
-Requires=xperia5-firmware-map.service
-After=systemd-udevd.service xperia5-firmware-map.service
-RequiresMountsFor=/run/xperia5-firmware/modem
+After=systemd-udevd.service
+ConditionPathExists=/usr/lib/xperia5-firmware/kernel/sony/sov41/slpi.mdt
 ConditionPathExists=/sys/firmware/devicetree/base/reserved-memory/sdsp-fastrpc-pool/no-map
 
 [Service]

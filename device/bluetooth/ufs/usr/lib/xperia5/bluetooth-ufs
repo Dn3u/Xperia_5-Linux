@@ -3,13 +3,13 @@
 set -eu
 
 driver=/sys/bus/serial/drivers/hci_uart_qca
-stock=/run/xperia5-firmware/bluetooth/image
+stock=/usr/lib/xperia5-firmware/kernel/qca
 read -r firmware </sys/module/firmware_class/parameters/path || [ -n "${firmware:-}" ]
 
-# Only reprobe once the kernel's search path resolves to the mounted stock files.
+# Only reprobe once the kernel's search path resolves to the packaged files.
 for file in crbtfw21.tlv crnv21.bin; do
     [ "$firmware/qca/$file" -ef "$stock/$file" ] || {
-        printf '%s\n' "Bluetooth firmware not available from bluetooth_b: $file" >&2
+        printf '%s\n' "Packaged Bluetooth firmware unavailable: $file" >&2
         exit 1
     }
 done

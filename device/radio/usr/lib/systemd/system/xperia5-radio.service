@@ -4,9 +4,8 @@ ConditionPathExists=/sys/module/rmtfs_mem/parameters/stock_memshare_enable
 ConditionPathExists=/var/lib/xperia5-radio/modem_fs1
 ConditionPathExists=/var/lib/xperia5-radio/modem_fs2
 ConditionPathExists=/var/lib/xperia5-radio/modem_fsg
-RequiresMountsFor=/run/xperia5-firmware/modem /run/xperia5-firmware/vendor-b
-Requires=xperia5-firmware-map.service
-After=local-fs.target NetworkManager.service xperia5-firmware-map.service
+ConditionPathExists=/usr/lib/xperia5-firmware/radio/modem.mdt
+After=local-fs.target NetworkManager.service
 
 [Service]
 Type=notify

@@ -27,7 +27,7 @@ done
     { printf 'Output directory must be empty.\n' >&2; exit 1; }
 [[ -z "$radio" && -z "$radio_license" || -n "$radio" && -f "$radio_license" ]] || usage
 if [[ -n "$sensors" && -z "$radio" ]]; then
-    printf 'Sensor services require the locally prepared radio and firmware mount services.\n' >&2
+    printf 'Sensor services require the locally prepared radio and firmware services.\n' >&2
     exit 1
 fi
 release=6.18.64-Xperia5
@@ -70,13 +70,11 @@ link_unit "$hardware" timers.target wants xperia5-usb-startup-recover.timer
 if [[ -n "$radio" ]]; then
     bash "$repo/tools/verify-radio-payload.sh" "$radio"
     install -Dm0644 "$radio_license" "$work/output/radio-payload.LICENSE"
+    install -Dm0644 "$repo/device/radio-src/rmtfs/LICENSE" "$work/output/radio-rmtfs.LICENSE"
+    install -Dm0644 "$repo/device/radio-src/tqftpserv/LICENSE" "$work/output/radio-tqftpserv.LICENSE"
     mkdir "$work/radio"
     cp -a "$radio/." "$work/radio/"
-    link_unit "$work/radio" multi-user.target wants xperia5-firmware-map.service
     link_unit "$work/radio" multi-user.target wants xperia5-radio.service
-    for mount_unit in "$work/radio/usr/lib/systemd/system/"*.mount; do
-        link_unit "$work/radio" multi-user.target wants "${mount_unit##*/}"
-    done
     link_unit "$hardware" multi-user.target wants xperia5-adsp-firmware.service
     link_unit "$hardware" sockets.target wants xperia5-gnss.socket
 fi
@@ -102,7 +100,7 @@ radio_package='' radio_archive=''
 if [[ -n "$radio" ]]; then
     artifacts+=(radio)
     radio_package=xperia5-radio
-    radio_archive='radio.tar.zst radio-payload.LICENSE'
+    radio_archive='radio.tar.zst radio-payload.LICENSE radio-rmtfs.LICENSE radio-tqftpserv.LICENSE'
 fi
 for artifact in "${artifacts[@]}"; do
     tar --sort=name --owner=0 --group=0 -C "$work" -cf - "$artifact" |
@@ -115,7 +113,7 @@ sed -e "s/@RADIO_PACKAGE@/$radio_package/" -e "s/@RADIO_ARCHIVE@/$radio_archive/
     cd "$work/output"
     printf '\nsha256sums=(\n'
     checksums=(hardware.tar.zst modules.tar.zst)
-    if [[ -n "$radio" ]]; then checksums+=(radio.tar.zst radio-payload.LICENSE); fi
+    if [[ -n "$radio" ]]; then checksums+=(radio.tar.zst radio-payload.LICENSE radio-rmtfs.LICENSE radio-tqftpserv.LICENSE); fi
     sha256sum "${checksums[@]}" | awk '{printf "    \047%s\047\n", $1}'
     printf ')\n'
 ) >> "$work/output/PKGBUILD"

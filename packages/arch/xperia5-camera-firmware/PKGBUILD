@@ -1,6 +1,6 @@
 pkgname=xperia5-camera-firmware
 pkgver=3
-pkgrel=3
+pkgrel=4
 pkgdesc='Sony Xperia 5 rear camera mode tables and local camera access rules'
 arch=(any)
 license=('LicenseRef-Sony-local-firmware')
@@ -11,7 +11,7 @@ sha256sums=('363b2044ad9ff2b951d0551aa4948ece0fa8c9a5ab6bfccc24b8bf159aa275af'
             '0b6535a214012bf2d2f4a31442d7b98feaac754006d1c06afb34a28b9f4507fa')
 
 build() {
-    local vendor_library="${XPERIA5_CAMERA_VENDOR_LIBRARY:-/run/xperia5-firmware/vendor-b/lib/libcammw.so}"
+    local vendor_library="${XPERIA5_CAMERA_VENDOR_LIBRARY:?Set XPERIA5_CAMERA_VENDOR_LIBRARY to your extracted libcammw.so}"
     local output
     if [[ ! -r "$vendor_library" ]]; then
         printf 'Cannot read Sony camera library: %s\n' "$vendor_library" >&2

@@ -40,4 +40,4 @@
 
 [KVM 兼容性记录](docs/hardware/virtualization.md)
 
-项目自有源码采用 [GPL-2.0-only](LICENSE)。第三方组件保留各自的许可证和署名。默认配置从只读挂载的固件分区直接读取所需固件。指定的额外文件由使用者从匹配的 Xperia 5（Bahamut）非官方 LineageOS 20 或设备分区自行提取。[固件准备说明](docs/firmware-and-packages.md)
+项目自有源码采用 [GPL-2.0-only](LICENSE)。第三方组件保留各自的许可证和署名。设备固件由使用者从匹配的 Xperia 5（Bahamut）非官方 LineageOS 20 或设备分区提取，再在本地构建成软件包。安装后直接从根文件系统读取固件，无需挂载 Android 固件分区。[固件准备说明](docs/firmware-and-packages.md)

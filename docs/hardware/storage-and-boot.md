@@ -14,7 +14,7 @@
 
 SOV41 的主验证配置把 Arch Linux ARM 放在 UFS 的 userdata 分区，Btrfs 和 ext4 均已验证启动。#799 启用了 `CONFIG_QFMT_V2`，带用户、组和项目配额的 ext4 测试卷已通过读写和离线检查。microSD 也用于移植与运行验证。initramfs 按 microSD、USB、UFS 的顺序检查候选根。默认扫描 microSD 上可用的分区，对 USB 和 UFS 则匹配 GPT 分区名 userdata。显式指定 UUID、PARTUUID 或 PARTLABEL 时仍按传输类型筛选。 [initramfs 源码](../../initramfs/root/init)
 
-实机的 UFS 根分区枚举为 `/dev/sda77`。Linux 也为 USB 大容量存储分配 `/dev/sdX`，枚举次序可能变化，日常配置优先使用经核实的分区标识。GitHub 打包源码中的 radio 配置用 systemd 只读挂载固件分区。 [固件来源](../firmware-and-packages.md)
+实机的 UFS 根分区枚举为 `/dev/sda77`。Linux 也为 USB 大容量存储分配 `/dev/sdX`，枚举次序可能变化，日常配置优先使用经核实的分区标识。固件由使用者自行提取、打包，安装后直接从 Linux 根分区加载。 [固件来源](../firmware-and-packages.md)
 
 ## 救援与内核模块
 

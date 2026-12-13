@@ -104,7 +104,7 @@ sony_ready() {
 }
 
 sony_online=0
-if [[ -x "$assets/sony-runtime/linker64" ]] &&
+if [[ -x /usr/lib/xperia5-firmware/android-runtime/linker64 ]] &&
     sony_loop=$("$assets/sony-runtime.sh" "$work/sony"); then
     if launch sony -p DevicePolicy=closed -p "DeviceAllow=$sony_loop rw" \
         -p ProtectSystem=strict -p ProtectKernelTunables=yes \

@@ -17,10 +17,10 @@ test "$(cat "$slpi/firmware")" = "$firmware"
 test "$(cat "$slpi/state")" = offline
 test "$(basename "$(readlink -f "$slpi/device")")" = 2400000.remoteproc
 
-stock_firmware=/run/xperia5-firmware/modem/image/slpi.mdt
+stock_firmware=/usr/lib/xperia5-firmware/kernel/sony/sov41/slpi.mdt
 kernel_firmware_dir=$(cat /sys/module/firmware_class/parameters/path)
 if [[ ! -r "$stock_firmware" || ! "$kernel_firmware_dir/$firmware" -ef "$stock_firmware" ]]; then
-    printf 'SLPI firmware mapping from modem_b is unavailable: %s\n' "$kernel_firmware_dir/$firmware" >&2
+    printf 'Packaged SLPI firmware is unavailable: %s\n' "$kernel_firmware_dir/$firmware" >&2
     exit 1
 fi
 

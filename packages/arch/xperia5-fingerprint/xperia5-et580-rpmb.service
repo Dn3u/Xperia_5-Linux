@@ -1,6 +1,6 @@
 [Unit]
 Description=Xperia 5 ET580 trusted application listeners
-RequiresMountsFor=/run/xperia5-firmware/vendor-b
+ConditionPathExists=/usr/lib/xperia5-firmware/kernel/egista.mdt
 Conflicts=qsee-supplicant.service
 
 [Service]

@@ -5,9 +5,7 @@ from argparse import ArgumentParser
 from hashlib import sha256
 from pathlib import Path
 from struct import Struct, unpack_from
-import subprocess
 import sys
-from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
 
@@ -209,45 +207,6 @@ def speaker_rx_topology(etc, speaker):
     return select_topology_v3(data, topology)
 
 
-def stage_speaker_firmware(etc):
-    vendor = Path("/run/xperia5-firmware/vendor-b")
-    firmware = Path("/run/xperia5-radio/fw")
-    firmware_path = Path("/sys/module/firmware_class/parameters/path")
-    options = subprocess.check_output(
-        ["findmnt", "-nr", "--mountpoint", vendor, "-o", "VFS-OPTIONS"], text=True
-    ).strip().split(",")
-    if etc != vendor / "etc" or "ro" not in options:
-        raise ValueError("read-only Sony vendor_b firmware mount is required")
-    if firmware_path.read_text().strip() != str(firmware):
-        raise ValueError("Xperia radio firmware search path is unavailable")
-    relative = "qcom/sm8150/sony/bahamut"
-    target = (firmware / relative).resolve()
-    anchor = next(path for path in (target, *target.parents) if path.is_dir())
-    if target not in (firmware / relative, Path("/run/xperia5-firmware/linux") / relative) or subprocess.check_output(
-        ["findmnt", "-nr", "--target", anchor, "-o", "FSTYPE"], text=True
-    ).strip() != "tmpfs":
-        raise ValueError("Xperia firmware staging directory must be in RAM")
-
-    speaker = read_speaker(etc)
-    topology = speaker_rx_topology(etc, speaker)
-    if len(topology) > 256 or WORD.unpack_from(topology, 8)[0] != 0x10010F8B:
-        raise ValueError("unsupported Sony speakerphone RX topology")
-    files = {"rx-topology.bin": topology}
-    for kind in ("static", "dynamic"):
-        files[f"{kind}.bin"] = speaker_table(speaker, kind)
-        files[f"{kind}.col"] = column_info(kind)
-
-    target.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".voice-", dir=target) as temporary:
-        for name, data in files.items():
-            path = Path(temporary) / name
-            path.write_bytes(data)
-            path.chmod(0o600)
-        for name in files:
-            (Path(temporary) / name).replace(target / f"voice-speaker-{name}")
-    print("Staged Sony speakerphone calibration from read-only vendor_b")
-
-
 def inspect(file, names):
     data = file.read_bytes()
     chunks = read_chunks(data)
@@ -284,19 +243,11 @@ def main():
                         help="write a CVD 1.1 speakerphone table to stdout")
     export.add_argument("--speaker-rx-topology", action="store_true",
                         help="write the speakerphone's AVCS RX topology to stdout")
-    export.add_argument("--stage-speaker-firmware", action="store_true",
-                        help="stage the speakerphone firmware under the Xperia radio runtime")
     parser.add_argument("--columns", action="store_true",
                         help="write the selected table's CVD column metadata instead")
     args = parser.parse_args()
     if args.columns and not args.speaker_table:
         parser.error("--columns requires --speaker-table")
-    if args.stage_speaker_firmware:
-        try:
-            stage_speaker_firmware(args.etc)
-        except (OSError, ValueError, subprocess.CalledProcessError) as error:
-            parser.exit(1, f"Unable to stage Sony speakerphone calibration: {error}\n")
-        return
     if args.speaker_rx_topology:
         sys.stdout.buffer.write(speaker_rx_topology(args.etc, read_speaker(args.etc)))
         return

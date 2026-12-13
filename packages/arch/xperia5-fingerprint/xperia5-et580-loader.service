@@ -2,7 +2,7 @@
 Description=Xperia 5 ET580 trusted application
 Requires=xperia5-et580-rpmb.service
 After=xperia5-et580-rpmb.service
-RequiresMountsFor=/run/xperia5-firmware/vendor-b
+ConditionPathExists=/usr/lib/xperia5-firmware/kernel/egista.mdt
 
 [Service]
 Type=notify

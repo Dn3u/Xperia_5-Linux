@@ -40,4 +40,4 @@ A native AArch64 Linux port for the first-generation Sony Xperia 5 (Bahamut, Sna
 
 [KVM compatibility notes](docs/hardware/virtualization.md)
 
-Project-owned source is licensed under [GPL-2.0-only](LICENSE). Third-party components retain their own licenses and attribution. The default configuration reads firmware directly from read-only firmware mounts. Extract the specified additional files yourself from the matching unofficial LineageOS 20 release for Xperia 5 (Bahamut) or from the device partitions. [Firmware preparation guide](docs/firmware-and-packages.md)
+Project-owned source is licensed under [GPL-2.0-only](LICENSE). Third-party components retain their own licenses and attribution. Extract the required firmware from the matching unofficial LineageOS 20 release for Xperia 5 (Bahamut) or from the device, then build the firmware packages locally. The installed system reads firmware from its root filesystem without mounting the Android firmware partitions. [Firmware preparation guide](docs/firmware-and-packages.md)

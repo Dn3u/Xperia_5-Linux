@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+pkgname=xperia5-firmware-local
+pkgver=796
+pkgrel=2
+pkgdesc='Xperia 5 firmware and calibration prepared from local inputs'
+arch=(aarch64)
+license=('LicenseRef-Sony-LineageOS-local-device-files')
+options=(!strip !debug)
+source=(firmware.tar.zst)
+sha256sums=('@FIRMWARE_SHA256@')
+
+package() {
+    cp -a "$srcdir/usr" "$pkgdir/"
+}

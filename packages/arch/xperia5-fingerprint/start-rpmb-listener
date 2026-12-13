@@ -2,12 +2,6 @@
 set -eu
 umask 077
 
-vendor=/run/xperia5-firmware/vendor-b
-case ",$(findmnt --mountpoint "$vendor" -n -o OPTIONS)," in
-    *,ro,*) ;;
-    *) echo "A read-only vendor_b firmware mount is required" >&2; exit 1 ;;
-esac
-
 device=$(readlink -e /sys/class/rpmb/rpmb0/device)
 case "$device" in
     */1d84000.ufshc/*/ufs_rpmb0) ;;
